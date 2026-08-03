@@ -36,3 +36,80 @@ In the developer console in game, you must run `uncapfps` every time to fully un
 ```
 Tabbing out may crash your game sometimes
 ```
+
+# Program Guide
+
+HOW TO USE
+----------
+
+1. Put ChivUnlock.exe in the same folder as CMW.exe.
+
+   That folder is usually:
+   ...\steamapps\common\chivalrymedievalwarfare\Binaries\Win64\
+
+   (If you put it somewhere else, it will try to find the game by itself.
+    You can also drag CMW.exe onto ChivUnlock.exe.)
+
+2. Close the game and Steam.
+
+3. Double-click ChivUnlock.exe and press Y.
+
+4. Start the game, open the console, and type:   UNCAPFPS
+
+5. Join a server. Your FPS is no longer limited to 90.
+
+You have to type UNCAPFPS every time you start the game. That part is normal
+and is not something this tool can change.
+
+
+TO UNDO IT
+----------
+
+Run ChivUnlock.exe again and press Y. It restores the original file from the
+backup it made (CMW.exe.bak).
+
+Or in Steam: Chivalry > Properties > Installed Files > Verify integrity of
+game files.
+
+
+IF SOMETHING GOES WRONG
+-----------------------
+
+"Could not find CMW.exe"
+    Put the tool in the Win64 folder next to CMW.exe.
+
+"Cannot write to the game file"
+    Close the game and Steam, then right-click > Run as administrator.
+
+"This does not look like the game build this tool was made for"
+    The game updated. Do NOT try to force it - the tool is out of date.
+    Nothing was changed to your files.
+
+
+WHAT IT ACTUALLY CHANGES
+------------------------
+
+Two bytes in CMW.exe:
+
+  offset 0x46334F   0F 84  ->  90 E9
+  offset 0x442CD8   73     ->  EB
+
+The first stops the engine calculating a frame-rate cap when you are connected
+to a server. The second stops a separate 120 FPS ceiling being applied when the
+game loads its config.
+
+Before writing anything, the tool checks the surrounding bytes match what it
+expects, and makes a backup. If anything is different it refuses and changes
+nothing. After writing, it reads the file back and verifies the change landed.
+
+Nothing else in the file is touched. No files are added except the backup.
+
+
+NOTES
+-----
+
+Built for this exact game build:
+  CMW.exe  SHA-256 bb7b1f52e49bf647e9ec24c5745d36427f725a18442355cd77335c7481facdaa
+
+Any game update invalidates it. Modifying a multiplayer game client is your
+own decision and your own responsibility - consider where you are running it.

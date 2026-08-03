@@ -1,6 +1,9 @@
 # ChivalryMW-FPS-Uncap
 Script to remove the FPS Cap in Chivalry Medieval Warfare
 
+### Requirements
+- Python 3.14.2
+
 
 ### Applying
 

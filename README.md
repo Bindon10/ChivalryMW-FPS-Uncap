@@ -5,6 +5,10 @@ Script to remove the FPS Cap in Chivalry Medieval Warfare
 ```
 If you do not know how to use Python, scroll below to the program instructions instead.
 ```
+```
+Do keep in mind that this game is VAC protected, while VAC hasn't done a damn thing in years of people cheating in this game, this is a use at your own risk tool.
+```
+
 
 ### Requirements
 - Python 3.14.2

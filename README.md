@@ -1,5 +1,5 @@
 # ChivalryMW-FPS-Uncap
-Script to remove the FPS Cap in Chivalry Medieval Warfare
+Script / Program to remove the FPS Cap in Chivalry Medieval Warfare
 
 
 ## Disclaimers
@@ -12,7 +12,9 @@ If you do not know how to use Python, scroll below to the program instructions i
 ```
 Do keep in mind that this game is VAC protected, while VAC hasn't done a damn thing in years of people cheating in this game, this is a use at your own risk tool.
 ```
+### RivaTuner Settings that worked for me
 
+<img width="530" height="720" alt="image" src="https://github.com/user-attachments/assets/8a573689-5361-44f2-a469-8307ef1d41c6" />
 
 ### Requirements
 - Python 3.14.2

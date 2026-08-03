@@ -2,6 +2,10 @@
 Script to remove the FPS Cap in Chivalry Medieval Warfare
 
 
+## Disclaimers
+```
+If having above certain FPS values causes issues, you can use RTSS to Enforce a frame cap @ https://www.guru3d.com/download/rtss-rivatuner-statistics-server-download/
+```
 ```
 If you do not know how to use Python, scroll below to the program instructions instead.
 ```

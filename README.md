@@ -1,6 +1,8 @@
 # ChivalryMW-FPS-Uncap
 Script / Program to remove the FPS Cap in Chivalry Medieval Warfare
 
+Something of note: If you do not cap your framerate with RivaTuner or similar utilities, you may experience "Teleport" like behavior or hit desync. It would be best to cap your FPS at your monitor refresh rate.
+
 
 ## Disclaimers
 ```

@@ -1,6 +1,10 @@
 # ChivalryMW-FPS-Uncap
 Script / Program to remove the FPS Cap in Chivalry Medieval Warfare
 
+Something of note: If you do not cap your framerate with RivaTuner or similar utilities, you may experience "Teleport" like behavior or hit desync. It would be best to cap your FPS at your monitor refresh rate.
+
+HappyChap: Linux users can limit fps using MangoHud and the following launch options - MANGOHUD_CONFIG="fps_limit=181,no_display" mangohud %command%
+
 
 ## Disclaimers
 ```

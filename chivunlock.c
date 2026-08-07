@@ -612,6 +612,45 @@ static int ini_verify(const char *path, int fps) {
     return ok_smooth && ok_min && ok_max;
 }
 
+/*
+ * Whole-file integrity, without giving up on already-patched files.
+ *
+ * A plain SHA-256 comparison cannot work here: this tool must accept a file it
+ * has already modified, and a modified file has a different hash. v1.0 had a
+ * CLEAN_SHA constant for exactly this reason and never compared it - it was
+ * dead code, and the tool checked nothing outside its four byte windows.
+ *
+ * The way out: the only bytes allowed to differ are the four sites. So put
+ * every site back to its ORIGINAL value in a memory copy and hash THAT. If the
+ * file is stock, or stock plus any combination of this tool's own edits, the
+ * reconstruction is byte-identical to the shipped executable and the hash
+ * matches. Anything else - another mod, a crack, corruption, a tampered
+ * download - changes bytes we do not put back, and the hash does not match.
+ *
+ * This is strictly stronger than what a hash check on an untouched file would
+ * give, because it covers all ~19MB while still permitting our own edits.
+ */
+#ifndef CLEAN_SHA   /* overridable so the test harness can use its fixture */
+#define CLEAN_SHA "bb7b1f52e49bf647e9ec24c5745d36427f725a18442355cd77335c7481facdaa"
+#endif
+
+static int pristine_sha(const char *path, char *out) {
+    size_t len, i;
+    char *buf = read_whole(path, &len);
+    sha256_t c;
+    if (!buf) return 0;
+    for (i = 0; i < NSITE; i++) {
+        if (SITES[i].off < 0 ||
+            (size_t)SITES[i].off + SITES[i].window_len > len) { free(buf); return 0; }
+        memcpy(buf + SITES[i].off, SITES[i].window, (size_t)SITES[i].window_len);
+    }
+    sha256_init(&c);
+    sha256_update(&c, (const unsigned char *)buf, len);
+    sha256_final(&c, out);
+    free(buf);
+    return 1;
+}
+
 /* Warn if UNCAPFPS is bound anywhere - it clears the flag we rely on. */
 static void warn_uncapfps(const char *ini) {
     char other[1024];
@@ -657,7 +696,7 @@ int main(int argc, char **argv) {
     unsigned char got[MAXWIN];
     int states[NSITE];
     pe_t pe;
-    int i, assume_yes = 0, want_restore = 0, unknown = 0, todo = 0;
+    int i, assume_yes = 0, want_restore = 0, unknown = 0, todo = 0, allow_modified = 0;
     int fps = 0, hz, exe_ro = 0, ini_ro = 0;
 
     printf("Chivalry: Medieval Warfare - FPS limit fix  v" VERSION "\n");
@@ -667,6 +706,7 @@ int main(int argc, char **argv) {
     for (i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "-y") || !strcmp(argv[i], "/y")) assume_yes = 1;
         else if (!strcmp(argv[i], "--restore") || !strcmp(argv[i], "/restore")) want_restore = 1;
+        else if (!strcmp(argv[i], "--allow-modified")) allow_modified = 1;
         /* Anything not a recognised switch is the path. Only '-' is reserved,
          * because a Windows path never starts with it - '/' does on other
          * systems, and /y and /restore are already consumed above. */
@@ -755,6 +795,32 @@ int main(int argc, char **argv) {
         printf("Nothing has been changed.\n\n");
         printf("If the game updated, this tool is out of date and must not be used.\n");
         pause_exit(1);
+    }
+
+    /* Whole-file check: stock, or stock plus only our own edits? */
+    {
+        char pdig[65];
+        if (!pristine_sha(path, pdig)) {
+            printf("ERROR: could not read the game file for verification.\n");
+            pause_exit(1);
+        }
+        if (strcmp(pdig, CLEAN_SHA) != 0) {
+            printf("This game file has changes in it that did not come from this tool.\n\n");
+            printf("  a stock CMW.exe would be   %s\n", CLEAN_SHA);
+            printf("  yours, with this tool's own changes undone, is\n");
+            printf("                             %s\n\n", pdig);
+            printf("That usually means one of:\n");
+            printf("  - the game updated (most likely)\n");
+            printf("  - another mod or tool has edited CMW.exe\n");
+            printf("  - the file is damaged, or the download was tampered with\n\n");
+            printf("Nothing has been changed. Verify the game files in Steam and try\n");
+            printf("again. If you know why it differs and want to continue anyway,\n");
+            printf("run this from a command prompt with:  --allow-modified\n");
+            if (!allow_modified) pause_exit(1);
+            printf("\n--allow-modified given, continuing.\n\n");
+        } else {
+            printf("Verified: apart from this tool's own changes, the game file is stock.\n\n");
+        }
     }
 
     /* ---------------------------------------------------------- restore

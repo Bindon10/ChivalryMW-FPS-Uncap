@@ -1,9 +1,14 @@
 # ChivalryMW-FPS-Uncap
 
-Chivalry: Medieval Warfare limits your frame rate, and it ignores the setting that is
-supposed to control it. This tool fixes that so you can pick your own number.
+Chivalry limits your frame rate, and it ignores the setting that is supposed to control it.
+This tool fixes that so you can pick your own number.
 
-**Download `ChivUnlock.exe`, run it, answer two questions, done.**
+Works on **both games**:
+
+- Chivalry: Medieval Warfare (`CMW.exe`)
+- Chivalry: Deadliest Warrior (`CDW.exe`)
+
+**Download `ChivUnlock.exe`, run it, pick a game from the menu, done.**
 
 ---
 
@@ -28,47 +33,73 @@ What that means for you:
 - **Already used the old version? Just run this one.** You do not need to undo anything
   first. It recognises the old changes and reverses them for you.
 
+### Deadliest Warrior players — the `-1` trick has to go
+
+If you got past the 120 cap with `MinSmoothedFrameRate=120` and `MaxSmoothedFrameRate=-1`,
+that works by making the game compute a *negative* frame rate, which switches the limiter off
+entirely. It is the same unpaced game loop as `UNCAPFPS`, with the same teleporting and packet
+loss — just reached a different way.
+
+The tool replaces those values with a real number. **If you put `-1` back afterwards, the
+patch stops doing anything** — a negative rate switches the limiter off again no matter what
+the game file says.
+
 **Before you start:**
 
-- This is for the **Win64** version of the game. It will not work on the 32-bit build.
+- This is for the **Win64** version. It will not work on the 32-bit build.
 - **Run the game once first** if you have never launched it. The tool needs the settings file
-  the game creates on first run.
-- This game has VAC. VAC has not acted on this game in years, but modifying a multiplayer
+  the game creates on first run. Each game has its own.
+- These games have VAC. VAC has not acted on Chivalry in years, but modifying a multiplayer
   game client is your decision and your risk.
 
 ---
 
 # How to use it
 
-## Step by step
-
-**1. Put `ChivUnlock.exe` next to `CMW.exe`.**
-
-That folder is normally:
+**1. Put `ChivUnlock.exe` in your Chivalry folder.** Anywhere sensible works — it goes looking
+for both games on its own. The usual spots are:
 
 ```
 ...\steamapps\common\chivalrymedievalwarfare\Binaries\Win64\
+...\steamapps\common\chivalrymedievalwarfare\CDW\Binaries\Win64\
 ```
-
-If you put it somewhere else it will go looking for the game on its own. You can also drag
-`CMW.exe` onto `ChivUnlock.exe`.
 
 **2. Close the game.** Close Steam too if you hit an error later.
 
-**3. Double-click `ChivUnlock.exe`.**
+**3. Double-click `ChivUnlock.exe`.** You get a menu:
 
-It will show you what it found and then ask for your FPS limit:
+```
+Chivalry - FPS limit fix  v2.2
+Medieval Warfare and Deadliest Warrior
+=======================================
+
+  [1] Patch Chivalry: Medieval Warfare    already patched
+  [2] Patch Chivalry: Deadliest Warrior
+  [3] Undo  Chivalry: Medieval Warfare
+  [4] Undo  Chivalry: Deadliest Warrior   nothing to undo
+
+  [0] Quit
+
+Choose:
+```
+
+The note on the right tells you where each game stands — `not installed`, `already patched`,
+or `nothing to undo`. **Nothing is changed until you pick something**, and picking one game
+never touches the other.
+
+**4. Pick a game, then enter your FPS limit.**
 
 ```
 FPS limit [165]:
 ```
 
-The number in brackets is your monitor's refresh rate. **Press Enter to accept it**, or type
-a different number and press Enter.
+The number in brackets is your monitor's refresh rate. Press Enter to accept it, or type a
+different number.
 
-**4. Press `Y` to confirm.**
+**5. Press `Y` to confirm.** You come back to the menu afterwards, so you can do the other
+game too, or press `0` to quit.
 
-**5. Start the game.** That is it. No console command, nothing to type each session.
+**6. Start the game.** No console command, nothing to type each session.
 
 ## What number should I pick?
 
@@ -78,23 +109,25 @@ benefit to a limit higher than your monitor can display.
 If you want to override it anyway, somewhere between 144 and 200 is the safe range. Going
 much higher starts causing the same movement problems the old method had.
 
+You can set a different number for each game.
+
 ## Changing the number later
 
-Run `ChivUnlock.exe` again and type a different number. It will notice the game file is
-already done and only update the setting.
+Run it again and pick the same game. It will notice the game file is already done and only
+update the setting.
 
 ## Undoing it
 
-Easiest way, works always:
+Run it again and pick **[3]** or **[4]**.
 
-> Steam → right-click Chivalry → Properties → Installed Files → **Verify integrity of game
-> files**
+That puts the game file back exactly as it shipped. It does not need the backup to do it — it
+knows what the original bytes were — so it still works if you deleted the `.bak` or never had
+one.
 
-That puts the original game file back. Your FPS setting stays as it is, which is harmless —
-the game will simply ignore anything above 120 again.
+Your FPS setting is left alone, which is harmless: without the patch the game simply ignores
+anything above 120 again.
 
-If you are comfortable with a command prompt, `ChivUnlock.exe --restore` does the same thing
-to the game file.
+Steam's *Verify integrity of game files* also works, and always will.
 
 ---
 
@@ -103,11 +136,21 @@ to the game file.
 The tool tells you exactly what it did and did not change. It never leaves a half-finished
 job — if it cannot do something, it puts everything back and says so.
 
-**"Could not find CMW.exe"**
-Put the tool in the `Binaries\Win64` folder, next to `CMW.exe`.
+**"Could not find CMW.exe or CDW.exe"**
+Put the tool in one of the `Binaries\Win64` folders listed above, or drag the game's `.exe`
+onto it.
+
+**A game shows as `not installed` but you have it**
+Drag that game's `.exe` onto `ChivUnlock.exe` instead — that skips the menu and works on
+whatever you dropped on it. This can happen if your Steam library is on another drive in an
+unusual location.
+
+**A game shows as `UNRECOGNISED BUILD`**
+The game updated, or that file has been modified by something else. The tool refuses it. Do
+not try to force it.
 
 **"Could not find your game settings file"**
-Launch the game once and quit. That creates the file. Then run the tool again.
+Launch that game once and quit. That creates the file. Then run the tool again.
 
 **"Cannot write to the game file"**
 The game or Steam still has it open. Close both and try again.
@@ -115,17 +158,18 @@ The game or Steam still has it open. Close both and try again.
 **"Could not write the backup"**
 Windows is blocking writes to the game folder. Right-click the tool → Run as administrator.
 
-**"This does not look like the game build this tool was made for"**
-The game got an update. **Do not try to force it.** The tool is out of date and it has
-changed nothing. Wait for an updated version.
+**"This game file has changes in it that did not come from this tool"**
+Something other than this tool has edited the game file. Verify your game files in Steam and
+try again. Nothing was changed.
 
 **"Your settings file did not take the change"**
 Something else has the file open, or it is locked. Close the game and Steam and try again.
 
-If you would rather just set it by hand, open:
+If you would rather just set it by hand, open the settings file for that game:
 
 ```
-Documents\My Games\Chivalry Medieval Warfare\UDKGame\Config\UDKEngine.ini
+Medieval Warfare   Documents\My Games\Chivalry Medieval Warfare\UDKGame\Config\UDKEngine.ini
+Deadliest Warrior  Documents\My Games\Chivalry Deadliest Warrior\CDWGame\Config\  (the *Engine.ini in there)
 ```
 
 and under the `[Engine.Engine]` heading set:
@@ -144,18 +188,18 @@ MaxSmoothedFrameRate=165
 > It is also the copy in your **Documents** folder, not the one in the game's install folder.
 
 **Marked read-only?**
-Some guides tell you to set `UDKEngine.ini` to read-only so the game stops overwriting your
-settings. That is fine — the tool clears the flag while it writes and **puts it back
-afterwards**. You do not need to change anything.
+Some guides tell you to set the settings file to read-only so the game stops overwriting it.
+That is fine — the tool clears the flag while it writes and **puts it back afterwards**. You
+do not need to change anything.
 
 ---
 
 ## What it actually changes
 
-Four bytes in `CMW.exe`, and three lines in your settings file. Nothing else, and no new
-files except the two backups it makes.
+A handful of bytes in the game file, and three lines in that game's settings file. Nothing
+else, and no new files except the two backups it makes.
 
-In the game file:
+**Chivalry: Medieval Warfare** — four bytes in `CMW.exe`:
 
 | What | Why |
 |---|---|
@@ -168,8 +212,16 @@ The last two only apply if you used the old tool. Two separate 120 limits is the
 old version had to switch the limiter off entirely — it only knew about the first one, and
 with the second still in place a limit above 120 was impossible.
 
-In `Documents\My Games\Chivalry Medieval Warfare\UDKGame\Config\UDKEngine.ini`, under the
-`[Engine.Engine]` heading:
+**Chivalry: Deadliest Warrior** — one byte in `CDW.exe`:
+
+| What | Why |
+|---|---|
+| `0xC12E56`  `76` → `EB` | Stops the 120 limit inside the frame limiter |
+
+That build never had the config-load limit, which is why one byte is enough — and why `-1` in
+the ini appeared to work there but not in Medieval Warfare.
+
+In the settings file, under `[Engine.Engine]`:
 
 ```ini
 bSmoothFrameRate=TRUE
@@ -181,27 +233,27 @@ Before writing anything it checks the surrounding bytes are exactly what it expe
 anything is off, it refuses and changes nothing. After writing, it reads both files back to
 confirm the changes actually landed.
 
-Backups: `CMW.exe.bak` and `UDKEngine.ini.bak`, both next to the originals.
+Backups sit next to the originals: `CMW.exe.bak` / `CDW.exe.bak`, and `<name>.ini.bak`.
 
 ---
 
-## Built for this game build
+## Built for these game builds
 
-The stock file this was built against:
+The stock files this was built against:
 
 ```
 CMW.exe  bb7b1f52e49bf647e9ec24c5745d36427f725a18442355cd77335c7481facdaa
+CDW.exe  d27933af73d3d3d3af50ea527eee546cf833a7e7e2b3ec7f7541bc2e4e6a9f5c
 ```
 
-`ChivUnlock.exe` cannot simply compare that fingerprint, because a file it has already
-patched has a different one. So it does something better: it puts all four of its own edits
-back in memory, and fingerprints *that*. If your game file is stock — or stock plus this
-tool's own changes, in any combination — the reconstruction matches exactly. Anything else
-does not.
+`ChivUnlock.exe` cannot simply compare those fingerprints, because a file it has already
+patched has a different one. So it does something better: it puts its own edits back in
+memory, and fingerprints *that*. If your game file is stock — or stock plus this tool's own
+changes, in any combination — the reconstruction matches exactly. Anything else does not.
 
 That means it checks the **whole file**, not just the parts it edits. If another mod, a bad
-download, or file corruption has changed a byte anywhere in `CMW.exe`, it stops and tells
-you, and changes nothing. You will see one of these near the top of its output:
+download, or file corruption has changed a byte anywhere, it stops and tells you, and changes
+nothing. You will see one of these:
 
 ```
 Verified: apart from this tool's own changes, the game file is stock.
@@ -218,4 +270,23 @@ files in Steam first.
 A game update also trips this, along with the other checks, and the tool refuses. That is
 deliberate — a refusal is much better than a corrupted game file.
 
-Steam's *Verify integrity of game files* undoes everything at any time.
+---
+
+## Command line
+
+The menu only appears when you run it with no arguments. Give it a file and it does exactly
+that and nothing else:
+
+```
+ChivUnlock.exe path\to\CMW.exe                 # patch that file
+ChivUnlock.exe path\to\CDW.exe --fps 165 -y    # no prompts
+ChivUnlock.exe path\to\CMW.exe --restore       # undo that file
+```
+
+| Flag | Meaning |
+|---|---|
+| `--fps <n>` | Set the limit without being asked. 30–1000. |
+| `--ini <path>` | Use a specific settings file instead of looking for it. |
+| `--restore` | Undo the game-file changes. |
+| `--allow-modified` | Continue even if the game file has changes this tool did not make. |
+| `-y` | Answer yes to confirmations. |

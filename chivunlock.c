@@ -1,6 +1,7 @@
 /*
- * Chivalry: Medieval Warfare - FPS limit fix  (v2.0)
+ * Chivalry - FPS limit fix  (v2.1)
  *
+ * Handles both Medieval Warfare (CMW.exe) and Deadliest Warrior (CDW.exe).
  * Supersedes v1.0. Read this before touching anything.
  *
  * WHAT CHANGED, AND WHY
@@ -77,9 +78,10 @@
 #else
 #include <sys/stat.h>
 #include <unistd.h>
+#include <dirent.h>
 #endif
 
-#define VERSION "2.0"
+#define VERSION "2.2"
 
 /* --------------------------------------------------------------- SHA-256 */
 
@@ -239,7 +241,7 @@ typedef struct {
     long               off;              /* resolved at runtime             */
 } site_t;
 
-static site_t SITES[] = {
+static site_t CMW_SITES[] = {
   { "netdriver-bypass",
     "restore the engine's frame limiter (undoes the old v1.0 uncap)",
     0x140463F4FULL, 9,
@@ -269,11 +271,76 @@ static site_t SITES[] = {
      0x0F,0x28,0xC1},                           /* MOVAPS XMM0,XMM1         */
     17, 1, {0xEB}, WANT_PATCHED, -1 },
 };
-#define NSITE ((int)(sizeof(SITES)/sizeof(SITES[0])))
+/*
+ * Deadliest Warrior needs ONE site.
+ *
+ * Its config validator has no counterpart to Ceiling A - cross-referencing the
+ * 120.0f literal at 0x1411AEE00 returns four readers, and unlike CMW none of
+ * them is EngineConfigValidate_ClampRates. That is confirmed independently by
+ * player behaviour: the community works around the cap with
+ * MaxSmoothedFrameRate=-1, which only produces an effect if the ini value
+ * survives config load unmodified. Nothing is clamping it.
+ *
+ * What -1 actually does, for the record: UE3's Clamp is
+ * `X<Min ? Min : X<Max ? X : Max`, so Clamp(rate, 120, -1) falls through to Max
+ * and returns -1.0f. That is negative, so it passes Min(-1, 120) untouched and
+ * then fails the `0.0f < rate` gate - the unpaced path, reached sideways.
+ * Patching the pacer does NOT fix that on its own; the ini has to stop saying
+ * -1, which is why this tool writes it.
+ */
+static site_t CDW_SITES[] = {
+  { "pacer-120-ceiling",
+    "stop the frame limiter truncating your FPS to 120",
+    0x140C13A56ULL, 22,
+    {0xFF,0x90,0x80,0x02,0x00,0x00,             /* CALL [RAX+0x280]         */
+     0xF3,0x0F,0x10,0x0D,0xAD,0xB3,0x59,0x00,   /* MOVSS XMM1,[0x1411AEE00] */
+     0x0F,0x2F,0xC1,                            /* COMISS XMM0,XMM1         */
+     0x76,0x03,                                 /* JBE +3                   */
+     0x0F,0x28,0xC1},                           /* MOVAPS XMM0,XMM1         */
+    17, 1, {0xEB}, WANT_PATCHED, -1 },
+};
+
+/* --------------------------------------------------------------- builds */
+
+typedef struct {
+    const char *label;
+    const char *exe;              /* file name to look for                 */
+    const char *docs_subdir;      /* under Documents\My Games\             */
+    const char *ini_rel[4];       /* candidates below that, '/' separated  */
+    const char *clean_sha;        /* stock file, reconstructed             */
+    unsigned long long const_va;  /* the 120.0f the pacer compares against */
+    site_t *sites;
+    int nsites;
+} build_t;
+
+#ifndef CLEAN_SHA_CMW   /* overridable so the test harness can use its fixture */
+#define CLEAN_SHA_CMW "bb7b1f52e49bf647e9ec24c5745d36427f725a18442355cd77335c7481facdaa"
+#endif
+#ifndef CLEAN_SHA_CDW
+#define CLEAN_SHA_CDW "d27933af73d3d3d3af50ea527eee546cf833a7e7e2b3ec7f7541bc2e4e6a9f5c"
+#endif
+
+static build_t BUILDS[] = {
+  { "Chivalry: Medieval Warfare", "CMW.exe", "Chivalry Medieval Warfare",
+    { "UDKGame/Config/UDKEngine.ini", NULL, NULL, NULL },
+    CLEAN_SHA_CMW, 0x14118BE10ULL,
+    CMW_SITES, (int)(sizeof CMW_SITES / sizeof CMW_SITES[0]) },
+
+  { "Chivalry: Deadliest Warrior", "CDW.exe", "Chivalry Deadliest Warrior",
+    { "CDWGame/Config/CDWEngine.ini", "CDWGame/Config/UDKEngine.ini",
+      "UDKGame/Config/CDWEngine.ini", NULL },
+    CLEAN_SHA_CDW, 0x1411AEE00ULL,
+    CDW_SITES, (int)(sizeof CDW_SITES / sizeof CDW_SITES[0]) },
+};
+#define NBUILD ((int)(sizeof BUILDS / sizeof BUILDS[0]))
+
+/* Selected once in main; the rest of the file works through these. */
+static const build_t *BUILD = NULL;
+static site_t *SITES = NULL;
+static int NSITE = 0;
 
 /* The float the pacer clamps against. Checked so that a build whose section
  * layout shifted cannot silently pass on the byte window alone. */
-#define PACER_CONST_VA 0x14118BE10ULL
 static const unsigned char PACER_CONST[4] = {0x00,0x00,0xF0,0x42};   /* 120.0f */
 
 enum { ST_ORIGINAL, ST_PATCHED, ST_UNKNOWN };
@@ -374,8 +441,11 @@ static int ask_yes(int assume_yes) {
 
 /* ------------------------------------------------------------------ locate */
 
-static const char *SUFFIX =
+/* Relative to a Steam library root. CDW is a separate binary in a subfolder. */
+static const char *SUFFIX_CMW =
     "steamapps\\common\\chivalrymedievalwarfare\\Binaries\\Win64\\CMW.exe";
+static const char *SUFFIX_CDW =
+    "steamapps\\common\\chivalrymedievalwarfare\\CDW\\Binaries\\Win64\\CDW.exe";
 
 static char found_path[1024];
 
@@ -385,23 +455,110 @@ static int try_path(const char *p) {
     return 1;
 }
 
+/*
+ * Find one specific game. Used to build the menu, so it has to be able to say
+ * "not installed" rather than just failing.
+ */
+static int locate_build(const build_t *b, char *out, size_t n) {
+    int cmw = (strcmp(b->exe, "CMW.exe") == 0);
+    char buf[1024];
+    char drive;
+    size_t i;
+
+    if (try_path(b->exe)) goto hit;
+    if (try_path(cmw ? "Binaries\\Win64\\CMW.exe"
+                     : "CDW\\Binaries\\Win64\\CDW.exe")) goto hit;
+    if (try_path(cmw ? "Binaries/Win64/CMW.exe"
+                     : "CDW/Binaries/Win64/CDW.exe")) goto hit;
+#ifndef _WIN32
+    {
+        /* CHIV_ROOT: an explicit install root. Also what the test harness uses
+         * to exercise discovery without a real Steam library present. */
+        const char *root = getenv("CHIV_ROOT");
+        const char *home = getenv("HOME");
+        const char *steam[] = { ".steam/steam", ".local/share/Steam", ".steam/root",
+                                ".var/app/com.valvesoftware.Steam/.local/share/Steam" };
+        if (root && *root) {
+            snprintf(buf, sizeof buf, "%s/%s", root,
+                     cmw ? "Binaries/Win64/CMW.exe" : "CDW/Binaries/Win64/CDW.exe");
+            if (try_path(buf)) goto hit;
+        }
+        if (home) for (i = 0; i < sizeof steam / sizeof steam[0]; i++) {
+            snprintf(buf, sizeof buf, "%s/%s/steamapps/common/chivalrymedievalwarfare/%s",
+                     home, steam[i],
+                     cmw ? "Binaries/Win64/CMW.exe" : "CDW/Binaries/Win64/CDW.exe");
+            if (try_path(buf)) goto hit;
+        }
+        return 0;
+    }
+#else
+    for (drive = 'C'; drive <= 'Z'; drive++) {
+        const char *sfx = cmw ? SUFFIX_CMW : SUFFIX_CDW;
+        snprintf(buf, sizeof buf, "%c:\\SteamLibrary\\%s", drive, sfx);
+        if (try_path(buf)) goto hit;
+        snprintf(buf, sizeof buf, "%c:\\Program Files (x86)\\Steam\\%s", drive, sfx);
+        if (try_path(buf)) goto hit;
+        snprintf(buf, sizeof buf, "%c:\\Steam\\%s", drive, sfx);
+        if (try_path(buf)) goto hit;
+        snprintf(buf, sizeof buf, "%c:\\Games\\Steam\\%s", drive, sfx);
+        if (try_path(buf)) goto hit;
+    }
+    (void)i;
+    return 0;
+#endif
+hit:
+    snprintf(out, n, "%s", found_path);
+    (void)drive;
+    return 1;
+}
+
 static int locate(void) {
     char buf[1024];
     char drive;
+    /* Next to the tool first - that is where the instructions put it. */
     if (try_path("CMW.exe")) return 1;
+    if (try_path("CDW.exe")) return 1;
     if (try_path("Binaries\\Win64\\CMW.exe")) return 1;
+    if (try_path("CDW\\Binaries\\Win64\\CDW.exe")) return 1;
+#ifndef _WIN32
+    {
+        /* Proton / Wine: the game files themselves are ordinary Linux paths.
+         * Only the settings file hides inside the prefix. */
+        const char *home = getenv("HOME");
+        const char *steam[] = { ".steam/steam", ".local/share/Steam", ".steam/root",
+                                ".var/app/com.valvesoftware.Steam/.local/share/Steam" };
+        size_t i;
+        if (try_path("Binaries/Win64/CMW.exe")) return 1;
+        if (try_path("CDW/Binaries/Win64/CDW.exe")) return 1;
+        if (home) for (i = 0; i < sizeof steam / sizeof steam[0]; i++) {
+            snprintf(buf, sizeof buf, "%s/%s/steamapps/common/chivalrymedievalwarfare"
+                     "/Binaries/Win64/CMW.exe", home, steam[i]);
+            if (try_path(buf)) return 1;
+            snprintf(buf, sizeof buf, "%s/%s/steamapps/common/chivalrymedievalwarfare"
+                     "/CDW/Binaries/Win64/CDW.exe", home, steam[i]);
+            if (try_path(buf)) return 1;
+        }
+        return 0;      /* drive-letter scan below is meaningless here */
+    }
+#endif
     for (drive = 'C'; drive <= 'Z'; drive++) {
-        snprintf(buf, sizeof buf, "%c:\\SteamLibrary\\%s", drive, SUFFIX);
+        snprintf(buf, sizeof buf, "%c:\\SteamLibrary\\%s", drive, SUFFIX_CMW);
         if (try_path(buf)) return 1;
-        snprintf(buf, sizeof buf, "%c:\\Program Files (x86)\\Steam\\%s", drive, SUFFIX);
+        snprintf(buf, sizeof buf, "%c:\\SteamLibrary\\%s", drive, SUFFIX_CDW);
         if (try_path(buf)) return 1;
-        snprintf(buf, sizeof buf, "%c:\\Steam\\%s", drive, SUFFIX);
+        snprintf(buf, sizeof buf, "%c:\\Program Files (x86)\\Steam\\%s", drive, SUFFIX_CMW);
         if (try_path(buf)) return 1;
-        snprintf(buf, sizeof buf, "%c:\\Games\\Steam\\%s", drive, SUFFIX);
+        snprintf(buf, sizeof buf, "%c:\\Program Files (x86)\\Steam\\%s", drive, SUFFIX_CDW);
         if (try_path(buf)) return 1;
-        snprintf(buf, sizeof buf, "%c:\\SteamLibrary\\steamapps\\common"
-                 "\\chivalrymedievalwarfare\\Binaries\\Win64\\CMW.exe", drive);
+        snprintf(buf, sizeof buf, "%c:\\Steam\\%s", drive, SUFFIX_CMW);
         if (try_path(buf)) return 1;
+        snprintf(buf, sizeof buf, "%c:\\Steam\\%s", drive, SUFFIX_CDW);
+        if (try_path(buf)) return 1;
+        snprintf(buf, sizeof buf, "%c:\\Games\\Steam\\%s", drive, SUFFIX_CMW);
+        if (try_path(buf)) return 1;
+        snprintf(buf, sizeof buf, "%c:\\Games\\Steam\\%s", drive, SUFFIX_CDW);
+        if (try_path(buf)) return 1;
+
     }
     return 0;
 }
@@ -419,21 +576,104 @@ static int locate(void) {
 
 #define GAME_SECTION "[Engine.Engine]"
 
-static int ini_path(char *out, size_t n) {
+/* Relative to a Documents folder: "My Games/<subdir>/<candidate>" */
+static int try_docs(char *out, size_t n, const char *docs, const build_t *b) {
+    int i;
+    /* Bound the caller-supplied prefix so the composed path cannot be silently
+     * truncated into a different, possibly existing, path. */
+    if (strlen(docs) + strlen(b->docs_subdir) + 96 > n) return 0;
+    for (i = 0; i < 4 && b->ini_rel[i]; i++) {
+        snprintf(out, n, "%s/My Games/%s/%s", docs, b->docs_subdir, b->ini_rel[i]);
+        if (file_exists(out)) return 1;
+    }
+    return 0;
+}
+
+#ifndef _WIN32
+/*
+ * Under Proton the settings file is not in the user's real home - it is inside
+ * the game's Wine prefix, under compatdata. Rather than hardcode Chivalry's
+ * Steam AppID (which would be one more thing to be wrong about, and which
+ * differs for a non-Steam shortcut), every prefix is scanned for a directory
+ * named after the game. Whichever prefix owns it, we find it.
+ *
+ * Steam libraries on other disks are NOT found by this - their compatdata sits
+ * next to the library, not under ~/.steam. That is what --ini is for.
+ */
+static int try_user_dir(char *out, size_t n, const char *userdir, const build_t *b) {
+    const char *docs[] = { "Documents", "My Documents" };
+    char d[640];
+    size_t i;
+    if (strlen(userdir) + 16 > sizeof d) return 0;
+    for (i = 0; i < sizeof docs / sizeof docs[0]; i++) {
+        snprintf(d, sizeof d, "%s/%s", userdir, docs[i]);
+        if (try_docs(out, n, d, b)) return 1;
+    }
+    return 0;
+}
+
+static int scan_compatdata(char *out, size_t n, const char *cdroot, const build_t *b) {
+    char userdir[2048];
+    struct dirent *e;
+    DIR *d = opendir(cdroot);
+    if (!d) return 0;
+    if (strlen(cdroot) > sizeof userdir - 320) { closedir(d); return 0; }
+    while ((e = readdir(d)) != NULL) {
+        if (e->d_name[0] == '.') continue;
+        if (strlen(e->d_name) > 255) continue;
+        snprintf(userdir, sizeof userdir, "%s/%s/pfx/drive_c/users/steamuser",
+                 cdroot, e->d_name);
+        if (try_user_dir(out, n, userdir, b)) { closedir(d); return 1; }
+    }
+    closedir(d);
+    return 0;
+}
+#endif
+
+static int ini_path(char *out, size_t n, const build_t *b) {
 #ifdef _WIN32
     /* SHGetFolderPath, not %USERPROFILE%\Documents - it follows OneDrive and
      * any other redirection of the Documents folder, which plenty of users have. */
-    char docs[MAX_PATH];
-    if (SHGetFolderPathA(NULL, CSIDL_PERSONAL, NULL, SHGFP_TYPE_CURRENT, docs) != S_OK)
-        return 0;
-    snprintf(out, n, "%s\\My Games\\Chivalry Medieval Warfare"
-                     "\\UDKGame\\Config\\UDKEngine.ini", docs);
-    return 1;
+    {
+        char docs[MAX_PATH];
+        if (SHGetFolderPathA(NULL, CSIDL_PERSONAL, NULL, SHGFP_TYPE_CURRENT, docs) != S_OK)
+            return 0;
+        if (try_docs(out, n, docs, b)) return 1;
+        /* nothing on disk yet - report the first candidate so the message is useful */
+        snprintf(out, n, "%s/My Games/%s/%s", docs, b->docs_subdir, b->ini_rel[0]);
+        return 1;
+    }
 #else
-    const char *e = getenv("CHIV_INI");
-    if (!e) return 0;
-    snprintf(out, n, "%s", e);
-    return 1;
+    {
+        /* CHIV_INI stays non-Windows: it is the test harness's hook, and on
+         * Windows a hidden environment override of the Documents lookup would
+         * be a behaviour nobody asked for. --ini is the documented override on
+         * both platforms. */
+        const char *env = getenv("CHIV_INI");
+        const char *home = getenv("HOME");
+        const char *steam[] = { ".steam/steam", ".local/share/Steam", ".steam/root",
+                                ".var/app/com.valvesoftware.Steam/.local/share/Steam" };
+        char buf[1024];
+        size_t i;
+        if (env && *env) { snprintf(out, n, "%s", env); return 1; }
+        if (!home) return 0;
+
+        for (i = 0; i < sizeof steam / sizeof steam[0]; i++) {
+            snprintf(buf, sizeof buf, "%s/%s/steamapps/compatdata", home, steam[i]);
+            if (scan_compatdata(out, n, buf, b)) return 1;
+        }
+        /* plain Wine / Lutris */
+        snprintf(buf, sizeof buf, "%s/.wine/drive_c/users/steamuser", home);
+        if (try_user_dir(out, n, buf, b)) return 1;
+        {
+            const char *u = getenv("USER");
+            if (u) {
+                snprintf(buf, sizeof buf, "%s/.wine/drive_c/users/%s", home, u);
+                if (try_user_dir(out, n, buf, b)) return 1;
+            }
+        }
+        return 0;
+    }
 #endif
 }
 
@@ -630,12 +870,9 @@ static int ini_verify(const char *path, int fps) {
  * This is strictly stronger than what a hash check on an untouched file would
  * give, because it covers all ~19MB while still permitting our own edits.
  */
-#ifndef CLEAN_SHA   /* overridable so the test harness can use its fixture */
-#define CLEAN_SHA "bb7b1f52e49bf647e9ec24c5745d36427f725a18442355cd77335c7481facdaa"
-#endif
-
 static int pristine_sha(const char *path, char *out) {
-    size_t len, i;
+    size_t len;
+    int i;
     char *buf = read_whole(path, &len);
     sha256_t c;
     if (!buf) return 0;
@@ -689,40 +926,188 @@ static int refresh_rate(void) {
 #endif
 }
 
+/*
+ * Given one game's exe, find the other one's.
+ *
+ * Both live in the same install: CMW at <root>/Binaries/Win64/CMW.exe and CDW
+ * at <root>/CDW/Binaries/Win64/CDW.exe. Deriving the sibling from the path we
+ * already have is far more reliable than searching the disk again, because it
+ * cannot land on a different Steam library than the one in use.
+ */
+static int strip_tail(char *buf, const char *tail) {
+    size_t bl = strlen(buf), tl = strlen(tail);
+    size_t i;
+    if (bl < tl) return 0;
+    for (i = 0; i < tl; i++) {
+        char a = buf[bl - tl + i], b = tail[i];
+        if (a == '\\') a = '/';
+        if (b == '\\') b = '/';
+        if (tolower((unsigned char)a) != tolower((unsigned char)b)) return 0;
+    }
+    buf[bl - tl] = 0;
+    return 1;
+}
+
+/* Length-checked concatenation. snprintf here trips -Wformat-truncation
+ * because the destination size is a runtime value the compiler cannot bound. */
+static int join(char *out, size_t n, const char *a, const char *b) {
+    size_t la = strlen(a), lb = strlen(b);
+    if (la + lb + 1 > n) return 0;
+    memcpy(out, a, la);
+    memcpy(out + la, b, lb + 1);
+    return 1;
+}
+
+static int find_sibling(const char *path, const build_t *cur, char *out, size_t n) {
+    char root[1024];
+    if (strlen(path) >= sizeof root) return 0;
+    memcpy(root, path, strlen(path) + 1);
+
+    if (strcmp(cur->exe, "CMW.exe") == 0) {
+        if (!strip_tail(root, "Binaries/Win64/CMW.exe")) return 0;
+        if (!join(out, n, root, "CDW/Binaries/Win64/CDW.exe")) return 0;
+    } else {
+        if (!strip_tail(root, "CDW/Binaries/Win64/CDW.exe")) return 0;
+        if (!join(out, n, root, "Binaries/Win64/CMW.exe")) return 0;
+    }
+    return file_exists(out);
+}
+
+/*
+ * For the menu: is this game already fully patched?
+ *   1 = yes   0 = no, work to do   -1 = cannot tell (wrong build, unreadable)
+ */
+static int menu_state(const build_t *b, const char *path) {
+    FILE *f = fopen(path, "rb");
+    pe_t pe;
+    int k, all = 1;
+    if (!f) return -1;
+    if (!pe_load(f, &pe)) { fclose(f); return -1; }
+    for (k = 0; k < b->nsites; k++) {
+        long woff;
+        unsigned char w[MAXWIN];
+        site_t *st = &b->sites[k];
+        int state;
+        if (!pe_va_to_off(&pe, st->edit_va - st->index, &woff) ||
+            !read_at(f, woff, w, st->window_len)) { fclose(f); return -1; }
+        state = window_state(w, st);
+        if (state == ST_UNKNOWN) { fclose(f); return -1; }
+        if (state != st->want) all = 0;
+    }
+    fclose(f);
+    return all;
+}
+
 /* -------------------------------------------------------------------- main */
 
 int main(int argc, char **argv) {
     char path[1024], backup[1088], digest[65], ini[1024];
     unsigned char got[MAXWIN];
-    int states[NSITE];
+    int states[8];
     pe_t pe;
     int i, assume_yes = 0, want_restore = 0, unknown = 0, todo = 0, allow_modified = 0;
-    int fps = 0, hz, exe_ro = 0, ini_ro = 0;
+    int fps = 0, hz, exe_ro = 0, ini_ro = 0, did_sibling = 0;
+    int use_menu = 0, fps_from_flag = 0, ghave[2] = {0, 0};
+    char gpath[2][1024];
+    const char *ini_override = NULL;
 
-    printf("Chivalry: Medieval Warfare - FPS limit fix  v" VERSION "\n");
-    printf("========================================================\n\n");
+    printf("Chivalry - FPS limit fix  v" VERSION "\n");
+    printf("Medieval Warfare and Deadliest Warrior\n");
+    printf("=======================================\n\n");
 
     path[0] = 0;
     for (i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "-y") || !strcmp(argv[i], "/y")) assume_yes = 1;
         else if (!strcmp(argv[i], "--restore") || !strcmp(argv[i], "/restore")) want_restore = 1;
         else if (!strcmp(argv[i], "--allow-modified")) allow_modified = 1;
+        else if (!strcmp(argv[i], "--ini") && i + 1 < argc) ini_override = argv[++i];
+        else if (!strcmp(argv[i], "--fps") && i + 1 < argc) { fps = atoi(argv[++i]); fps_from_flag = 1; }
         /* Anything not a recognised switch is the path. Only '-' is reserved,
          * because a Windows path never starts with it - '/' does on other
          * systems, and /y and /restore are already consumed above. */
         else if (argv[i][0] != '-') snprintf(path, sizeof path, "%s", argv[i]);
     }
 
-    if (!path[0]) {
+    /*
+     * No path on the command line means the menu drives things. With a path
+     * (or --restore) the caller has already said what they want, so the tool
+     * does exactly that and nothing else - which is what scripts and the test
+     * harness rely on.
+     */
+    use_menu = (!path[0] && !want_restore);
+
+    if (use_menu) {
+        int k;
+        for (k = 0; k < NBUILD; k++)
+            ghave[k] = locate_build(&BUILDS[k], gpath[k], sizeof gpath[k]);
+        if (!ghave[0] && !ghave[1]) {
+            printf("Could not find CMW.exe or CDW.exe.\n\n");
+            printf("Put this program in the same folder as the game and run it again:\n");
+            printf("  Medieval Warfare   ...\\chivalrymedievalwarfare\\Binaries\\Win64\\\n");
+            printf("  Deadliest Warrior  ...\\chivalrymedievalwarfare\\CDW\\Binaries\\Win64\\\n\n");
+            printf("You can also drag the game's .exe onto this program.\n");
+            pause_exit(1);
+        }
+    } else if (!path[0]) {
         if (!locate()) {
-            printf("Could not find CMW.exe.\n\n");
-            printf("Put this program in the same folder as CMW.exe and run it again.\n");
-            printf("That folder is usually:\n");
-            printf("  ...\\steamapps\\common\\chivalrymedievalwarfare\\Binaries\\Win64\\\n\n");
-            printf("You can also drag CMW.exe onto this program.\n");
+            printf("Could not find CMW.exe or CDW.exe.\n\n");
+            printf("Drag the game's .exe onto this program, or pass it as an argument.\n");
             pause_exit(1);
         }
         snprintf(path, sizeof path, "%s", found_path);
+    }
+
+  for (;;) {                      /* one pass per game; see the tail of main */
+    unknown = 0; todo = 0; exe_ro = 0; ini_ro = 0;
+
+    if (use_menu) {
+        int choice = -1, k, st[2];
+        for (k = 0; k < NBUILD; k++)
+            st[k] = ghave[k] ? menu_state(&BUILDS[k], gpath[k]) : -2;
+
+        while (choice < 0) {
+            char line[64];
+            printf("\n");
+            for (k = 0; k < NBUILD; k++) {
+                const char *note = st[k] == -2 ? "not installed" :
+                                   st[k] == -1 ? "UNRECOGNISED BUILD" :
+                                   st[k] ==  1 ? "already patched" : "";
+                if (*note) printf("  [%d] Patch %-28s  %s\n", k + 1, BUILDS[k].label, note);
+                else       printf("  [%d] Patch %s\n", k + 1, BUILDS[k].label);
+            }
+            for (k = 0; k < NBUILD; k++) {
+                const char *note = st[k] == -2 ? "not installed" :
+                                   st[k] == -1 ? "UNRECOGNISED BUILD" :
+                                   st[k] ==  0 ? "nothing to undo" : "";
+                if (*note) printf("  [%d] Undo  %-28s  %s\n", k + 3, BUILDS[k].label, note);
+                else       printf("  [%d] Undo  %s\n", k + 3, BUILDS[k].label);
+            }
+            printf("\n  [0] Quit\n\n");
+            printf("Choose: ");
+            fflush(stdout);
+            if (!fgets(line, sizeof line, stdin)) { printf("\n"); return 0; }
+            if (line[0] == '0' || line[0] == 'q' || line[0] == 'Q') return 0;
+            if (line[0] >= '1' && line[0] <= '4') {
+                k = (line[0] - '1') % 2;
+                if (!ghave[k]) { printf("\n%s is not installed here.\n", BUILDS[k].label); continue; }
+                if (st[k] == -1) {
+                    printf("\n%s is not a build this tool recognises - refusing.\n",
+                           BUILDS[k].label);
+                    continue;
+                }
+                want_restore = (line[0] >= '3');
+                if (want_restore && st[k] == 0) {
+                    printf("\n%s is not patched - nothing to undo.\n", BUILDS[k].label);
+                    continue;
+                }
+                snprintf(path, sizeof path, "%s", gpath[k]);
+                choice = k;
+            } else {
+                printf("\nType 1, 2, 3, 4 or 0.\n");
+            }
+        }
+        if (!fps_from_flag) fps = 0;    /* ask per game - they may differ */
+        printf("\n");
     }
 
     printf("Game file : %s\n", path);
@@ -736,6 +1121,44 @@ int main(int argc, char **argv) {
             printf("\nERROR: that is not a 64-bit Windows program.\n");
             fclose(f); pause_exit(1);
         }
+
+        /*
+         * Which game is this? Try each build's site table and keep the one
+         * whose every window resolves AND reads as a known state. That is a
+         * stronger test than the filename, and it is what lets a renamed or
+         * relocated copy still be identified correctly.
+         */
+        {
+            int bi, best = -1;
+            for (bi = 0; bi < NBUILD; bi++) {
+                int ok = 1, k;
+                for (k = 0; k < BUILDS[bi].nsites && ok; k++) {
+                    long woff; unsigned char w[MAXWIN];
+                    site_t *st = &BUILDS[bi].sites[k];
+                    if (!pe_va_to_off(&pe, st->edit_va - st->index, &woff) ||
+                        !read_at(f, woff, w, st->window_len) ||
+                        window_state(w, st) == ST_UNKNOWN) ok = 0;
+                }
+                if (ok) { best = bi; break; }
+            }
+            if (best < 0) {
+                /* Nothing matched cleanly. Rather than stop with a vague
+                 * message, fall back to the build whose filename this is and
+                 * let the per-site report below show exactly what differs. */
+                const char *base = path + strlen(path);
+                int k;
+                while (base > path && base[-1] != '\\' && base[-1] != '/') base--;
+                best = 0;
+                for (k = 0; k < NBUILD; k++) {
+                    size_t bl = strlen(BUILDS[k].exe);
+                    if (strlen(base) == bl && ieq(base, BUILDS[k].exe, bl)) { best = k; break; }
+                }
+            }
+            BUILD  = &BUILDS[best];
+            SITES  = BUILD->sites;
+            NSITE  = BUILD->nsites;
+        }
+        printf("Game      : %s\n", BUILD->label);
 
         { sha256_t c; sha256_init(&c);
           unsigned char buf[65536]; size_t n;
@@ -756,7 +1179,7 @@ int main(int argc, char **argv) {
 
         /* the pacer's 120.0f, followed through .rdata */
         { long coff; unsigned char cb[4];
-          if (!pe_va_to_off(&pe, PACER_CONST_VA, &coff) ||
+          if (!pe_va_to_off(&pe, BUILD->const_va, &coff) ||
               !read_at(f, coff, cb, 4) ||
               memcmp(cb, PACER_CONST, 4) != 0) {
               printf("ERROR: this is not the game build this tool was made for.\n");
@@ -772,8 +1195,8 @@ int main(int argc, char **argv) {
             }
             states[i] = window_state(got, &SITES[i]);
             printf("  [%s] %s\n",
-                states[i] == ST_UNKNOWN ? " UNKNOWN " :
-                states[i] == SITES[i].want ? "  ready  " : " to fix  ",
+                states[i] == ST_UNKNOWN ? " UNKNOWN  " :
+                states[i] == SITES[i].want ? "already patched" : "  will change",
                 SITES[i].what);
             if (states[i] == ST_UNKNOWN) {
                 printf("        at file offset 0x%lX (VA 0x%llX)\n",
@@ -804,9 +1227,9 @@ int main(int argc, char **argv) {
             printf("ERROR: could not read the game file for verification.\n");
             pause_exit(1);
         }
-        if (strcmp(pdig, CLEAN_SHA) != 0) {
+        if (strcmp(pdig, BUILD->clean_sha) != 0) {
             printf("This game file has changes in it that did not come from this tool.\n\n");
-            printf("  a stock CMW.exe would be   %s\n", CLEAN_SHA);
+            printf("  a stock %s would be\n     %s\n", BUILD->exe, BUILD->clean_sha);
             printf("  yours, with this tool's own changes undone, is\n");
             printf("                             %s\n\n", pdig);
             printf("That usually means one of:\n");
@@ -837,10 +1260,10 @@ int main(int argc, char **argv) {
     if (want_restore) {
         int need = 0;
         for (i = 0; i < NSITE; i++) if (states[i] != ST_ORIGINAL) need++;
-        if (!need) { printf("The game file is already original.\n"); pause_exit(0); }
+        if (!need) { printf("The game file is already original.\n"); goto round_done; }
 
         printf("Undo all %d change%s to the game file? [y/N] ", need, need == 1 ? "" : "s");
-        if (!ask_yes(assume_yes)) { printf("\nLeft as-is.\n"); pause_exit(0); }
+        if (!ask_yes(assume_yes)) { printf("\nLeft as-is.\n"); goto round_done; }
 
         exe_ro = ro_get(path);
         if (exe_ro == 1) ro_set(path, 0);
@@ -880,21 +1303,40 @@ int main(int argc, char **argv) {
             }
         }
         printf("\nOriginal restored.\n");
-        printf("Your ini was not changed. If you want the stock 62 FPS cap back,\n");
-        printf("set MaxSmoothedFrameRate under [Engine.Engine] back to 62.\n");
-        pause_exit(0);
+        printf("Your settings file was not changed. The game will simply ignore\n");
+        printf("anything above 120 again.\n");
+        goto round_done;
     }
 
     /* --------------------------------------------------------- ini path */
-    if (!ini_path(ini, sizeof ini) || !file_exists(ini)) {
-        printf("Could not find your game settings file. It should be at:\n");
+    if (ini_override) snprintf(ini, sizeof ini, "%s", ini_override);
+    if ((ini_override || ini_path(ini, sizeof ini, BUILD)) && file_exists(ini)) {
+        /* found */
+    } else {
+        printf("Could not find your game settings file.\n\n");
+#ifdef _WIN32
+        printf("It should be at:\n");
         printf("  Documents\\My Games\\Chivalry Medieval Warfare\\UDKGame\\Config\\UDKEngine.ini\n\n");
         printf("Run the game once so it creates that file, then run this again.\n");
+#else
+        printf("Under Proton it lives inside the game's Wine prefix, normally:\n");
+        printf("  ~/.steam/steam/steamapps/compatdata/<id>/pfx/drive_c/users/steamuser/\n");
+        printf("      My Games/%s/%s\n\n", BUILD->docs_subdir, BUILD->ini_rel[0]);
+        printf("Every prefix under ~/.steam, ~/.local/share/Steam and ~/.wine was\n");
+        printf("checked. If your Steam library is on another disk, its compatdata is\n");
+        printf("next to that library instead - point at it directly:\n\n");
+        printf("  ./chivunlock /path/to/CMW.exe --ini /path/to/UDKEngine.ini\n\n");
+        printf("If the file does not exist at all, run the game once to create it.\n");
+#endif
         pause_exit(1);
     }
 
     /* ------------------------------------------------------------ pick */
     hz = refresh_rate();
+    if (fps > 0) {
+        printf("FPS limit: %d\n\n", fps);
+        goto have_fps;
+    }
     printf("This sets your FPS limit and keeps the game's own frame pacing on.\n");
     printf("Pacing is what stops the teleporting and packet loss that the old\n");
     printf("uncapped method caused.\n\n");
@@ -908,6 +1350,7 @@ int main(int argc, char **argv) {
         fps = atoi(line);
         if (fps == 0) fps = hz ? hz : 165;
     }
+have_fps:
     if (fps < 30 || fps > 1000) {
         printf("\n%d is outside the range this tool will set (30-1000).\n", fps);
         printf("Nothing has been changed.\n");
@@ -936,9 +1379,15 @@ int main(int argc, char **argv) {
         printf("settings, it keeps doing that.\n\n");
     }
 
-    printf("Make sure the game is CLOSED. Continue? [y/N] ");
-    if (!ask_yes(assume_yes)) { printf("\nNothing was changed.\n"); pause_exit(0); }
-    printf("\n");
+    if (did_sibling) {
+        /* They already said yes to this game when it was offered; asking a
+         * second time for the same decision just reads as a stuck program. */
+        printf("(already confirmed)\n\n");
+    } else {
+        printf("Make sure the game is CLOSED. Continue? [y/N] ");
+        if (!ask_yes(assume_yes)) { printf("\nNothing was changed.\n"); goto round_done; }
+        printf("\n");
+    }
 
     /* ------------------------------------------------------- patch exe */
     if (todo == 0) {
@@ -1052,6 +1501,36 @@ int main(int argc, char **argv) {
     printf("TO UNDO EVERYTHING\n");
     printf("  Run:  ChivUnlock.exe --restore\n");
     printf("  Or verify the game files in Steam.\n");
+
+    /*
+     * The two games are separate executables with separate settings files, so
+     * one run can only ever fix one of them. Rather than finish silently and
+     * leave the other capped, offer it - most people who own both play both.
+     */
+round_done:
+    if (use_menu) continue;         /* straight back to the menu */
+
+    {
+        char other[1024];
+        const build_t *done_build = BUILD;
+        if (!did_sibling && find_sibling(path, BUILD, other, sizeof other)) {
+            const build_t *ob = (done_build == &BUILDS[0]) ? &BUILDS[1] : &BUILDS[0];
+            printf("\n----------------------------------------------------------\n");
+            printf("%s is installed here too:\n  %s\n\n", ob->label, other);
+            printf("It has the same 120 cap and is not fixed yet.\n");
+            printf("Do that now as well, at %d FPS? [y/N] ", fps);
+            if (ask_yes(assume_yes)) {
+                printf("\n");
+                snprintf(path, sizeof path, "%s", other);
+                did_sibling = 1;
+                ini_override = NULL;      /* its settings file is a different one */
+                continue;
+            }
+            printf("\nLeft alone. Run this again on that file when you want it.\n");
+        }
+    }
+    break;
+  }
     pause_exit(0);
     return 0;
 }

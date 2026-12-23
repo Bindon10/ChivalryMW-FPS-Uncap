@@ -1029,6 +1029,185 @@ static int rtss_present(void) {
 }
 
 #ifdef _WIN32
+/* System32 only, so a DLL planted next to the game can't be picked up. */
+static HMODULE sys_dll(const char *name) {
+    return LoadLibraryExA(name, NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+}
+
+/*
+ * AMD Adrenalin via ADLX: Radeon Chill, Frame Rate Target Control and Wait for
+ * Vertical Refresh. ADLX only exposes global settings, not per-game profiles.
+ * Vtable indices from the ADLX SDK C headers.
+ */
+#define VT(o, i) (((void **)*(void **)(o))[i])
+typedef int (*ad_init_t)(unsigned long long, void **);
+typedef int (*ad_ver_t)(unsigned long long *);
+typedef int (*ad_term_t)(void);
+typedef int (*ad_get_t)(void *, void **);
+typedef long (*ad_rel_t)(void *);
+typedef unsigned (*ad_u_t)(void *);
+typedef int (*ad_at_t)(void *, unsigned, void **);
+typedef int (*ad_svc_t)(void *, void *, void **);
+typedef int (*ad_b_t)(void *, unsigned char *);
+typedef int (*ad_i_t)(void *, int *);
+
+static void ad_release(void *o) { if (o) ((ad_rel_t)VT(o, 1))(o); }
+
+static int amd_limits(int fps) {
+    HMODULE m = sys_dll("amdadlx64.dll");
+    ad_init_t init;
+    ad_ver_t qver;
+    ad_term_t term;
+    unsigned long long ver;
+    void *sys = NULL, *gpus = NULL, *svc = NULL;
+    int n = 0;
+    if (!m) return 0;
+    init = (ad_init_t)(void (*)(void))GetProcAddress(m, "ADLXInitialize");
+    qver = (ad_ver_t)(void (*)(void))GetProcAddress(m, "ADLXQueryFullVersion");
+    term = (ad_term_t)(void (*)(void))GetProcAddress(m, "ADLXTerminate");
+    if (init && qver && term && qver(&ver) == 0 && init(ver, &sys) == 0 && sys) {
+        if (((ad_get_t)VT(sys, 1))(sys, &gpus) == 0 &&            /* GetGPUs */
+            ((ad_get_t)VT(sys, 7))(sys, &svc) == 0) {             /* Get3DSettingsServices */
+            unsigned i, end = ((ad_u_t)VT(gpus, 6))(gpus);        /* End */
+            int chill = 0, frtc = 0, vsync = 0;
+            for (i = ((ad_u_t)VT(gpus, 5))(gpus); i < end; i++) { /* Begin */
+                void *gpu = NULL, *f = NULL;
+                unsigned char b;
+                int v, mode;
+                if (((ad_at_t)VT(gpus, 11))(gpus, i, &gpu) != 0) continue;   /* At_GPUList */
+
+                if (((ad_svc_t)VT(svc, 4))(svc, gpu, &f) == 0) {             /* GetChill */
+                    if (((ad_b_t)VT(f, 4))(f, &b) == 0 && b &&               /* IsEnabled */
+                        ((ad_i_t)VT(f, 7))(f, &v) == 0 && v > 0 && v < fps && !chill) { /* GetMaxFPS */
+                        printf("  - AMD Radeon Chill is on, with a maximum of %d FPS.\n", v);
+                        chill = 1; n++;
+                    }
+                    ad_release(f); f = NULL;
+                }
+                if (((ad_svc_t)VT(svc, 9))(svc, gpu, &f) == 0) {             /* GetFrameRateTargetControl */
+                    if (((ad_b_t)VT(f, 4))(f, &b) == 0 && b &&
+                        ((ad_i_t)VT(f, 6))(f, &v) == 0 && v > 0 && v < fps && !frtc) {  /* GetFPS */
+                        printf("  - AMD Frame Rate Target Control limits you to %d FPS.\n", v);
+                        frtc = 1; n++;
+                    }
+                    ad_release(f); f = NULL;
+                }
+                if (((ad_svc_t)VT(svc, 8))(svc, gpu, &f) == 0) {             /* GetWaitForVerticalRefresh */
+                    if (((ad_i_t)VT(f, 5))(f, &mode) == 0 && mode == 3 && !vsync) {  /* GetMode: WFVR_ALWAYS_ON */
+                        printf("  - AMD \"Wait for Vertical Refresh\" is set to Always On, which\n"
+                               "    holds you to your monitor's refresh rate.\n");
+                        vsync = 1; n++;
+                    }
+                    ad_release(f);
+                }
+                ad_release(gpu);
+            }
+        }
+        ad_release(svc);
+        ad_release(gpus);
+        term();     /* every interface released first, or ADLX reports orphans */
+    }
+    FreeLibrary(m);
+    return n;
+}
+
+/*
+ * Intel Graphics Control Library: frame limiter and VSync / capped flip modes,
+ * per game and global. Struct layouts from igcl_api.h (x64).
+ */
+typedef struct {
+    unsigned Size;
+    unsigned char Version;
+    int FeatureType;
+    char *ApplicationName;
+    signed char ApplicationNameLength;
+    unsigned char bSet;
+    int ValueType;
+    union { struct { unsigned char Enable; int Value; } i; unsigned EnableType; } Value;
+    int CustomValueSize;
+    void *pCustomValue;
+} ig3d_t;
+typedef char ig3d_size_check[sizeof(ig3d_t) == 56 ? 1 : -1];
+
+typedef struct {
+    unsigned Size;
+    unsigned char Version;
+    unsigned AppVersion, flags, SupportedVersion;
+    unsigned char uid[16];
+} iginit_t;
+typedef char iginit_size_check[sizeof(iginit_t) == 36 ? 1 : -1];
+
+typedef int (*ig_init_t)(iginit_t *, void **);
+typedef int (*ig_close_t)(void *);
+typedef int (*ig_enum_t)(void *, unsigned *, void **);
+typedef int (*ig_3d_t)(void *, ig3d_t *);
+
+static int ig_get(ig_3d_t get, void *dev, int feature, int vtype, char *app, ig3d_t *out) {
+    memset(out, 0, sizeof *out);
+    out->Size = sizeof *out;
+    out->FeatureType = feature;
+    out->ApplicationName = app;
+    out->ApplicationNameLength = (signed char)strlen(app);
+    out->ValueType = vtype;
+    return get(dev, out) == 0;
+}
+
+static int intel_limits(const char *exe, int fps) {
+    static const char *where[2] = { "for this game", "globally" };
+    HMODULE m = sys_dll("ControlLib.dll");
+    ig_init_t init;
+    ig_close_t closef;
+    ig_enum_t enumf;
+    ig_3d_t get;
+    iginit_t ia;
+    void *api = NULL, *devs[8];
+    unsigned cnt = 0, d;
+    int n = 0, frl = 0, vs = 0;
+    char app[64], none[1] = "";
+    const char *b = exe + strlen(exe);
+    if (!m) return 0;
+    while (b > exe && b[-1] != '\\' && b[-1] != '/') b--;
+    snprintf(app, sizeof app, "%s", b);
+    init   = (ig_init_t)(void (*)(void))GetProcAddress(m, "ctlInit");
+    closef = (ig_close_t)(void (*)(void))GetProcAddress(m, "ctlClose");
+    enumf  = (ig_enum_t)(void (*)(void))GetProcAddress(m, "ctlEnumerateDevices");
+    get    = (ig_3d_t)(void (*)(void))GetProcAddress(m, "ctlGetSet3DFeature");
+    memset(&ia, 0, sizeof ia);
+    ia.Size = sizeof ia;
+    ia.AppVersion = (1u << 16) | 1u;        /* CTL_MAKE_VERSION(1, 1) */
+    if (init && closef && enumf && get && init(&ia, &api) == 0) {
+        if (enumf(api, &cnt, NULL) == 0 && cnt) {
+            if (cnt > 8) cnt = 8;
+            if (enumf(api, &cnt, devs) == 0) {
+                for (d = 0; d < cnt; d++) {
+                    int k;
+                    for (k = 0; k < 2; k++) {
+                        char *name = k ? none : app;
+                        ig3d_t f;
+                        /* CTL_3D_FEATURE_FRAME_LIMIT, int32 */
+                        if (!frl && ig_get(get, devs[d], 2, 2, name, &f) && f.Value.i.Enable &&
+                            f.Value.i.Value > 0 && f.Value.i.Value < fps) {
+                            printf("  - Intel's frame rate limiter is set to %d FPS %s.\n",
+                                   f.Value.i.Value, where[k]);
+                            frl = 1; n++;
+                        }
+                        /* CTL_3D_FEATURE_GAMING_FLIP_MODES, enum: VSYNC_ON or CAPPED_FPS */
+                        if (!vs && ig_get(get, devs[d], 9, 4, name, &f) &&
+                            (f.Value.EnableType & ((1u << 2) | (1u << 5)))) {
+                            printf("  - Intel forces VSync %s, which holds you to your\n"
+                                   "    monitor's refresh rate.\n", where[k]);
+                            vs = 1; n++;
+                        }
+                    }
+                }
+            }
+        }
+        closef(api);
+    }
+    FreeLibrary(m);
+    return n;
+}
+
 /*
  * NVIDIA driver profile: Max Frame Rate and forced VSync. IDs, values and
  * struct layouts from the NVAPI SDK. Any failure just means no warning.
@@ -1067,7 +1246,7 @@ static int nv_get(nvgs_t gs, void *ses, void *prof[2], unsigned id, unsigned *ou
 
 static int nvidia_limits(const char *exe, int fps) {
     static const char *where[2] = { "in this game's NVIDIA profile", "in the NVIDIA global profile" };
-    HMODULE m = LoadLibraryA("nvapi64.dll");
+    HMODULE m = sys_dll("nvapi64.dll");
     nvqi_t qi;
     int n = 0;
     if (!m) return 0;
@@ -1255,6 +1434,8 @@ static int check_limiters(const char *ini, const char *exe, int fps, int hz) {
         }
     }
     n += nvidia_limits(exe, fps);
+    n += amd_limits(fps);
+    n += intel_limits(exe, fps);
     if (gpu_power_saving(exe)) {
         printf("  - Windows Graphics settings run this game on the power-saving GPU.\n");
         n++;
@@ -1292,8 +1473,8 @@ static void driver_hints(const char *ini) {
     printf("IF YOU STILL SEE A CAP\n");
     if (nv)    printf("  NVIDIA Control Panel / NVIDIA App: Max Frame Rate and Vertical sync,\n"
                       "  both Global and the CMW.exe / CDW.exe program profile.\n");
-    if (amd)   printf("  AMD Adrenalin: Radeon Chill, Frame Rate Target Control and\n"
-                      "  Wait for Vertical Refresh, globally and in the game's profile.\n");
+    if (amd)   printf("  AMD Adrenalin, Chivalry's game profile: Radeon Chill, Frame Rate\n"
+                      "  Target Control and Wait for Vertical Refresh (global ones were checked).\n");
     if (intel) printf("  Intel Graphics Software: frame rate limiter and VSync.\n");
     if (!nv && !amd && !intel)
         printf("  Your graphics driver's frame rate limiter and forced VSync settings.\n");

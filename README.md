@@ -139,6 +139,9 @@ frame rate on their own, lists any it finds, and asks before carrying on:
 - RivaTuner (installed or running)
 - Bandicam, Dxtory, Fraps, Lossless Scaling or Special K running
 - **NVIDIA** *Max Frame Rate* or forced *Vertical sync*, in the game's profile or globally
+- **AMD** *Radeon Chill*, *Frame Rate Target Control* or *Wait for Vertical Refresh* set to
+  Always On (global settings)
+- **Intel** frame rate limiter or forced VSync, in the game's profile or globally
 - Windows *Graphics settings* running the game on the power-saving GPU
 - the PC running on battery or battery saver
 - graphics wrappers next to the game (`d3d9.dll`, `dxgi.dll`, ...), a `dxvk.conf` frame
@@ -147,11 +150,9 @@ frame rate on their own, lists any it finds, and asks before carrying on:
 - VSync turned on in the game's own settings
 - `UNCAPFPS` in a keybind or config file
 
-AMD and Intel driver settings cannot be read from outside, so check these yourself if you
-still see a cap, both globally and in the game's own profile:
-
-- **AMD** Adrenalin: *Radeon Chill*, *Frame Rate Target Control*, *Wait for Vertical Refresh*
-- **Intel** Graphics Software: frame rate limiter and VSync
+AMD only lets other programs read its global settings, so if you still see a cap on a Radeon
+card, check Chivalry's own game profile in Adrenalin for *Radeon Chill*, *Frame Rate Target
+Control* and *Wait for Vertical Refresh*.
 
 In exclusive fullscreen the game picks the display mode itself, so a driver that forces VSync
 can hold you to that mode's refresh rate even if your desktop runs higher.

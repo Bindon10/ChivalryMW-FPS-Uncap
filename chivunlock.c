@@ -1,5 +1,5 @@
 /*
- * Chivalry - FPS limit fix  (v2.1)
+ * Chivalry - FPS limit fix  (v2.3)
  *
  * Handles both Medieval Warfare (CMW.exe) and Deadliest Warrior (CDW.exe).
  * Supersedes v1.0. Read this before touching anything.
@@ -75,13 +75,14 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <shlobj.h>
+#include <tlhelp32.h>
 #else
 #include <sys/stat.h>
 #include <unistd.h>
 #include <dirent.h>
 #endif
 
-#define VERSION "2.2"
+#define VERSION "2.3"
 
 /* --------------------------------------------------------------- SHA-256 */
 
@@ -354,6 +355,21 @@ static int window_state(const unsigned char *got, const site_t *p) {
     return ST_UNKNOWN;
 }
 
+/* Put every site back to the state it was read in - not a .bak that may be older. */
+static int revert_sites(const char *path, const int *states) {
+    FILE *f = fopen(path, "r+b");
+    int i, ok = 1;
+    if (!f) return 0;
+    for (i = 0; i < NSITE; i++) {
+        const unsigned char *b = states[i] == ST_ORIGINAL
+                               ? SITES[i].window + SITES[i].index : SITES[i].newb;
+        if (fseek(f, SITES[i].off + SITES[i].index, SEEK_SET) != 0 ||
+            fwrite(b, 1, SITES[i].new_len, f) != (size_t)SITES[i].new_len) ok = 0;
+    }
+    if (fclose(f) != 0) ok = 0;
+    return ok;
+}
+
 /* ------------------------------------------------------------------- utils */
 
 static void hexdump(const unsigned char *b, int n) {
@@ -377,6 +393,15 @@ static int copy_file(const char *src, const char *dst) {
         if (fwrite(buf, 1, n, b) != n) { ok = 0; break; }
     fclose(a);
     if (fclose(b) != 0) ok = 0;
+    return ok;
+}
+
+static int write_whole(const char *path, const char *buf, size_t n) {
+    FILE *f = fopen(path, "wb");
+    int ok;
+    if (!f) return 0;
+    ok = fwrite(buf, 1, n, f) == n;
+    if (fclose(f) != 0) ok = 0;
     return ok;
 }
 
@@ -764,7 +789,7 @@ static int ini_apply(const char *path, int fps, int *changed) {
             if (in_section && !done) {
                 /* leaving our section - emit whatever was missing from it */
                 if (!seen_smooth) { fprintf(out, "bSmoothFrameRate=TRUE\r\n");    (*changed)++; }
-                if (!seen_min)    { fprintf(out, "MinSmoothedFrameRate=22\r\n");  (*changed)++; }
+                if (!seen_min)    { fprintf(out, "MinSmoothedFrameRate=%d\r\n", fps); (*changed)++; }
                 if (!seen_max)    { fprintf(out, "MaxSmoothedFrameRate=%d\r\n", fps); (*changed)++; }
                 done = 1;
             }
@@ -772,13 +797,14 @@ static int ini_apply(const char *path, int fps, int *changed) {
                       && ieq(line, GAME_SECTION, strlen(GAME_SECTION));
         }
 
-        if (in_section && !done) {
+        if (in_section) {
             if (is_key(line, "bSmoothFrameRate")) {
                 fprintf(out, "bSmoothFrameRate=TRUE"); TERM();
                 seen_smooth = 1; (*changed)++; continue;
             }
             if (is_key(line, "MinSmoothedFrameRate")) {
-                fprintf(out, "MinSmoothedFrameRate=22"); TERM();
+                /* Min == Max pins the rate; otherwise it tracks the running average */
+                fprintf(out, "MinSmoothedFrameRate=%d", fps); TERM();
                 seen_min = 1; (*changed)++; continue;
             }
             if (is_key(line, "MaxSmoothedFrameRate")) {
@@ -796,8 +822,17 @@ static int ini_apply(const char *path, int fps, int *changed) {
     if (in_section && !done) {
         if (len && src[len-1] != '\n') fputs("\r\n", out);
         if (!seen_smooth) { fprintf(out, "bSmoothFrameRate=TRUE\r\n");    (*changed)++; }
-        if (!seen_min)    { fprintf(out, "MinSmoothedFrameRate=22\r\n");  (*changed)++; }
+        if (!seen_min)    { fprintf(out, "MinSmoothedFrameRate=%d\r\n", fps); (*changed)++; }
         if (!seen_max)    { fprintf(out, "MaxSmoothedFrameRate=%d\r\n", fps); (*changed)++; }
+        done = 1;
+    }
+
+    /* no [Engine.Engine] at all: add one */
+    if (!done) {
+        if (len && src[len-1] != '\n') fputs("\r\n", out);
+        fprintf(out, "\r\n" GAME_SECTION "\r\nbSmoothFrameRate=TRUE\r\n"
+                "MinSmoothedFrameRate=%d\r\nMaxSmoothedFrameRate=%d\r\n", fps, fps);
+        *changed += 3;
         done = 1;
     }
 
@@ -818,11 +853,12 @@ static int ini_apply(const char *path, int fps, int *changed) {
 static int ini_verify(const char *path, int fps) {
     size_t len, i = 0;
     char *src = read_whole(path, &len);
-    char want_max[64];
-    int in_section = 0, ok_smooth = 0, ok_min = 0, ok_max = 0;
+    char want_max[64], want_min[64];
+    int in_section = 0, ok_smooth = 0, ok_min = 0, ok_max = 0, clash = 0;
 
     if (!src) return 0;
     snprintf(want_max, sizeof want_max, "MaxSmoothedFrameRate=%d", fps);
+    snprintf(want_min, sizeof want_min, "MinSmoothedFrameRate=%d", fps);
 
     while (i < len) {
         size_t s = i, ce, a, b2, n;
@@ -844,12 +880,14 @@ static int ini_verify(const char *path, int fps) {
                       && ieq(line, GAME_SECTION, strlen(GAME_SECTION));
         } else if (in_section) {
             if      (!strcmp(line, "bSmoothFrameRate=TRUE"))   ok_smooth = 1;
-            else if (!strcmp(line, "MinSmoothedFrameRate=22")) ok_min = 1;
+            else if (!strcmp(line, want_min))                  ok_min = 1;
             else if (!strcmp(line, want_max))                  ok_max = 1;
+            else if (is_key(line, "bSmoothFrameRate") || is_key(line, "MinSmoothedFrameRate") ||
+                     is_key(line, "MaxSmoothedFrameRate")) clash = 1;   /* duplicate section */
         }
     }
     free(src);
-    return ok_smooth && ok_min && ok_max;
+    return ok_smooth && ok_min && ok_max && !clash;
 }
 
 /*
@@ -888,38 +926,406 @@ static int pristine_sha(const char *path, char *out) {
     return 1;
 }
 
-/* Warn if UNCAPFPS is bound anywhere - it clears the flag we rely on. */
-static void warn_uncapfps(const char *ini) {
-    char other[1024];
-    const char *names[] = { "UDKInput.ini", "UDKEngine.ini", "UDKGame.ini" };
-    size_t dirlen = strlen(ini);
-    int k;
-    while (dirlen && ini[dirlen-1] != '\\' && ini[dirlen-1] != '/') dirlen--;
+/* "<dir>/<prefix><what>", prefix taken from the engine ini (UDK, CDW, ...). */
+static void cfg_sibling(char *out, size_t n, const char *ini, const char *what) {
+    size_t dl = strlen(ini), bl;
+    const char *base;
+    while (dl && ini[dl-1] != '\\' && ini[dl-1] != '/') dl--;
+    base = ini + dl;
+    bl = strlen(base);
+    if (bl > 10 && ieq(base + bl - 10, "Engine.ini", 10)) bl -= 10;
+    else { base = "UDK"; bl = 3; }
+    snprintf(out, n, "%.*s%.*s%s", (int)dl, ini, (int)bl, base, what);
+}
+
+/* Trimmed value of key under section. 1 if found. */
+static int ini_get(const char *path, const char *sect, const char *key, char *out, size_t n) {
+    size_t len, i = 0;
+    char *src = read_whole(path, &len);
+    int in = 0, found = 0;
+    if (!src) return 0;
+    while (i < len && !found) {
+        size_t s = i, e, k;
+        char line[512];
+        while (i < len && src[i] != '\n') i++;
+        e = i;
+        if (i < len) i++;
+        while (s < e && (src[s] == ' ' || src[s] == '\t')) s++;
+        while (e > s && (src[e-1] == '\r' || src[e-1] == ' ' || src[e-1] == '\t')) e--;
+        k = e - s;
+        if (k >= sizeof line) k = sizeof line - 1;
+        memcpy(line, src + s, k);
+        line[k] = 0;
+        if (line[0] == '[')
+            in = strlen(line) == strlen(sect) && ieq(line, sect, strlen(sect));
+        else if (in && is_key(line, key)) {
+            const char *v = strchr(line, '=') + 1;
+            while (*v == ' ' || *v == '\t') v++;
+            snprintf(out, n, "%s", v);
+            found = 1;
+        }
+    }
+    free(src);
+    return found;
+}
+
+static int truthy(const char *v) {
+    return v[0] == '1' || tolower((unsigned char)v[0]) == 't';
+}
+
+/* UNCAPFPS clears the smoothing flag, so the pacer stops limiting at all. */
+static int warn_uncapfps(const char *ini) {
+    const char *names[] = { "Input.ini", "Engine.ini", "Game.ini" };
+    char other[1100];
+    int k, hits = 0;
     for (k = 0; k < 3; k++) {
         size_t len; char *buf; const char *p;
-        snprintf(other, sizeof other, "%.*s%s", (int)dirlen, ini, names[k]);
+        cfg_sibling(other, sizeof other, ini, names[k]);
         buf = read_whole(other, &len);
         if (!buf) continue;
         for (p = buf; *p; p++) {
             if ((*p == 'u' || *p == 'U') && ieq(p, "uncapfps", 8)) {
-                printf("\n  NOTE: \"UNCAPFPS\" appears in %s\n", names[k]);
-                printf("        That command turns the frame limiter OFF, which undoes\n");
-                printf("        what this tool does. Remove it from your keybinds.\n");
+                printf("  - \"UNCAPFPS\" appears in %s. That command turns the\n"
+                       "    frame limiter OFF. Remove it from your keybinds.\n", other);
+                hits++;
                 break;
             }
         }
         free(buf);
     }
+    return hits;
 }
 
+#ifdef _WIN32
+static int proc_running(const char *exe) {
+    PROCESSENTRY32 pe;
+    HANDLE h = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    int hit = 0;
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    pe.dwSize = sizeof pe;
+    if (Process32First(h, &pe)) do {
+        if (!_stricmp(pe.szExeFile, exe)) { hit = 1; break; }
+    } while (Process32Next(h, &pe));
+    CloseHandle(h);
+    return hit;
+}
+#endif
+
+/* RTSS installed or running: its limiter sits outside anything we patch. */
+static int rtss_present(void) {
+#ifdef _WIN32
+    const int dirs[] = { CSIDL_PROGRAM_FILESX86, CSIDL_PROGRAM_FILES };
+    char p[MAX_PATH + 64];
+    int i;
+    for (i = 0; i < 2; i++) {
+        if (SHGetFolderPathA(NULL, dirs[i], NULL, SHGFP_TYPE_CURRENT, p) != S_OK) continue;
+        strcat(p, "\\RivaTuner Statistics Server\\RTSS.exe");
+        if (file_exists(p)) return 1;
+    }
+    return proc_running("RTSS.exe");
+#else
+    return 0;
+#endif
+}
+
+#ifdef _WIN32
+/*
+ * NVIDIA driver profile: Max Frame Rate and forced VSync. IDs, values and
+ * struct layouts from the NVAPI SDK. Any failure just means no warning.
+ */
+typedef void *(*nvqi_t)(unsigned);
+typedef int (*nvv_t)(void);
+typedef int (*nvp_t)(void *);
+typedef int (*nvo_t)(void **);
+typedef int (*nvpp_t)(void *, void **);
+typedef int (*nvfa_t)(void *, const unsigned short *, void **, void *);
+typedef int (*nvgs_t)(void *, void *, unsigned, void *);
+
+#define NV_BADVER   (-9)
+#define NV_FRL      0x10835002u
+#define NV_VSYNC    0x00A879CFu
+
+/* Returns 0 app profile, 1 global, -1 not found. */
+static int nv_get(nvgs_t gs, void *ses, void *prof[2], unsigned id, unsigned *out) {
+    /* current SDK layout (12328, value at 8224), then the pre-u64 one */
+    static const unsigned size[2] = { 12328, 12320 }, off[2] = { 8224, 8220 };
+    static unsigned char set[12328];
+    int k, l;
+    for (k = 0; k < 2; k++) {
+        if (!prof[k]) continue;
+        for (l = 0; l < 2; l++) {
+            int r;
+            memset(set, 0, sizeof set);
+            *(unsigned *)set = size[l] | (1u << 16);
+            r = gs(ses, prof[k], id, set);
+            if (r == 0) { memcpy(out, set + off[l], 4); return k; }
+            if (r != NV_BADVER) break;
+        }
+    }
+    return -1;
+}
+
+static int nvidia_limits(const char *exe, int fps) {
+    static const char *where[2] = { "in this game's NVIDIA profile", "in the NVIDIA global profile" };
+    HMODULE m = LoadLibraryA("nvapi64.dll");
+    nvqi_t qi;
+    int n = 0;
+    if (!m) return 0;
+    qi = (nvqi_t)(void (*)(void))GetProcAddress(m, "nvapi_QueryInterface");
+    if (qi) {
+        nvv_t init = (nvv_t)qi(0x0150E828);
+        nvo_t cs   = (nvo_t)qi(0x0694D52E);
+        nvp_t ds   = (nvp_t)qi(0xDAD9CFF8), ls = (nvp_t)qi(0x375DBD6B);
+        nvpp_t gg  = (nvpp_t)qi(0x617BFF9F);
+        nvfa_t fa  = (nvfa_t)qi(0xEEE566B2);
+        nvgs_t gs  = (nvgs_t)qi(0x73BF8338);
+        void *ses = NULL, *prof[2] = { NULL, NULL };
+        if (init && cs && ds && ls && gg && fa && gs && init() == 0 && cs(&ses) == 0) {
+            if (ls(ses) == 0) {
+                static unsigned short wname[2048];
+                static unsigned char app[20492];
+                const char *b = exe + strlen(exe);
+                unsigned v;
+                int i, w;
+                while (b > exe && b[-1] != '\\' && b[-1] != '/') b--;
+                for (i = 0; b[i] && i < 2047; i++) wname[i] = (unsigned char)tolower((unsigned char)b[i]);
+                wname[i] = 0;
+                gg(ses, &prof[1]);
+                memset(app, 0, sizeof app);
+                *(unsigned *)app = 20492 | (4u << 16);
+                if ((i = fa(ses, wname, &prof[0], app)) == NV_BADVER) {
+                    *(unsigned *)app = 12296 | (1u << 16);
+                    i = fa(ses, wname, &prof[0], app);
+                }
+                if (i != 0) prof[0] = NULL;
+
+                if ((w = nv_get(gs, ses, prof, NV_FRL, &v)) >= 0 && v && (int)v < fps) {
+                    printf("  - NVIDIA \"Max Frame Rate\" is set to %u FPS %s.\n", v, where[w]);
+                    n++;
+                }
+                if ((w = nv_get(gs, ses, prof, NV_VSYNC, &v)) >= 0 &&
+                    (v == 0x47814940u || v == 0x32610244u || v == 0x71271021u || v == 0x13245256u)) {
+                    printf("  - NVIDIA \"Vertical sync\" is forced on %s, which holds\n"
+                           "    you to your monitor's refresh rate.\n", where[w]);
+                    n++;
+                }
+            }
+            ds(ses);
+        }
+    }
+    FreeLibrary(m);
+    return n;
+}
+
+/* Windows "Graphics settings" can pin the game to the power-saving GPU. */
+static int gpu_power_saving(const char *exe) {
+    char full[MAX_PATH], data[256];
+    DWORD type, len = sizeof data - 1;
+    HKEY k;
+    int hit = 0;
+    if (!GetFullPathNameA(exe, sizeof full, full, NULL)) return 0;
+    if (RegOpenKeyExA(HKEY_CURRENT_USER, "Software\\Microsoft\\DirectX\\UserGpuPreferences",
+                      0, KEY_READ, &k) != ERROR_SUCCESS) return 0;
+    if (RegQueryValueExA(k, full, NULL, &type, (BYTE *)data, &len) == ERROR_SUCCESS &&
+        type == REG_SZ) {
+        data[len] = 0;
+        hit = strstr(data, "GpuPreference=1;") != NULL;
+    }
+    RegCloseKey(k);
+    return hit;
+}
+#endif
+
+/* First number after "key =" on a non-comment line, or -1. */
+static long conf_num(const char *path, const char *key) {
+    size_t len, i = 0, kl = strlen(key);
+    char *src = read_whole(path, &len);
+    long v = -1;
+    if (!src) return -1;
+    while (i < len) {
+        const char *p = src + i;
+        while (i < len && src[i] != '\n') i++;
+        if (i < len) src[i++] = 0;
+        while (*p == ' ' || *p == '\t') p++;
+        if (ieq(p, key, kl)) {
+            p += kl;
+            while (*p == ' ' || *p == '\t') p++;
+            if (*p == '=') { v = strtol(p + 1, NULL, 10); }
+        }
+    }
+    free(src);
+    return v;
+}
+
+/* Wrappers next to the game exe (DXVK, ReShade, Special K) and their limits. */
+static int wrapper_limits(const char *exe, int fps) {
+    static const char *dlls[] = { "d3d9.dll", "d3d11.dll", "dxgi.dll", "d3d10core.dll", "opengl32.dll" };
+    char dir[1024], p[1100];
+    const char *e;
+    size_t dl = strlen(exe), k;
+    long v;
+    int n = 0, any = 0;
+    while (dl && exe[dl-1] != '\\' && exe[dl-1] != '/') dl--;
+    snprintf(dir, sizeof dir, "%.*s", (int)dl, exe);
+
+    for (k = 0; k < sizeof dlls / sizeof dlls[0]; k++) {
+        snprintf(p, sizeof p, "%s%s", dir, dlls[k]);
+        if (file_exists(p)) {
+            if (!any) printf("  - %s is next to the game. Graphics wrappers (DXVK, ReShade,\n"
+                             "    Special K) can have their own frame limit or VSync.\n", dlls[k]);
+            any = 1;
+        }
+    }
+    n += any;
+    snprintf(p, sizeof p, "%sdxvk.conf", dir);
+    if (((v = conf_num(p, "d3d9.maxFrameRate")) > 0 && v < fps) ||
+        ((v = conf_num(p, "dxgi.maxFrameRate")) > 0 && v < fps)) {
+        printf("  - dxvk.conf limits the game to %ld FPS (maxFrameRate).\n", v);
+        n++;
+    }
+    if (conf_num(p, "d3d9.presentInterval") > 0 || conf_num(p, "dxgi.syncInterval") > 0) {
+        printf("  - dxvk.conf forces VSync (presentInterval / syncInterval).\n");
+        n++;
+    }
+    if ((e = getenv("DXVK_FRAME_RATE")) && (v = atol(e)) > 0 && v < fps) {
+        printf("  - The DXVK_FRAME_RATE environment variable limits you to %ld FPS.\n", v);
+        n++;
+    }
+    return n;
+}
+
+#ifndef _WIN32
+/* MangoHud's fps_limit, global or per-game. */
+static int mangohud_limits(int fps) {
+    const char *cfg = getenv("XDG_CONFIG_HOME"), *home = getenv("HOME"), *env;
+    const char *files[] = { "MangoHud.conf", "wine-CMW.conf", "wine-CDW.conf" };
+    char p[1100];
+    size_t k;
+    long v;
+    int n = 0;
+    for (k = 0; k < sizeof files / sizeof files[0]; k++) {
+        if (cfg && *cfg) snprintf(p, sizeof p, "%s/MangoHud/%s", cfg, files[k]);
+        else if (home)   snprintf(p, sizeof p, "%s/.config/MangoHud/%s", home, files[k]);
+        else return n;
+        if ((v = conf_num(p, "fps_limit")) > 0 && v < fps) {
+            printf("  - MangoHud limits you to %ld FPS (fps_limit in %s).\n", v, files[k]);
+            n++;
+        }
+    }
+    if ((env = getenv("MANGOHUD_CONFIG")) && strstr(env, "fps_limit")) {
+        printf("  - MANGOHUD_CONFIG sets an fps_limit.\n");
+        n++;
+    }
+    return n;
+}
+#endif
+
+/*
+ * Frame-rate limits outside the game file and ini. Prints each one found and
+ * returns the count. hz is the display refresh, 0 if unknown.
+ */
+static int check_limiters(const char *ini, const char *exe, int fps, int hz) {
+    char p[1100], v[64];
+    int n = 0;
+
+    if (rtss_present()) {
+        printf("  - You have RivaTuner installed, which may limit your framerate outside\n"
+               "    of the ini and game patch. Check its framerate limit for this game.\n");
+        n++;
+    }
+#ifdef _WIN32
+    {
+        static const char *tools[][2] = {
+            { "bdcam.exe", "Bandicam" }, { "Dxtory.exe", "Dxtory" },
+            { "fraps.exe", "Fraps" },    { "LosslessScaling.exe", "Lossless Scaling" },
+            { "SKIF.exe", "Special K" } };
+        size_t k;
+        for (k = 0; k < sizeof tools / sizeof tools[0]; k++)
+            if (proc_running(tools[k][0])) {
+                printf("  - %s is running. It has its own frame rate limit.\n", tools[k][1]);
+                n++;
+            }
+    }
+    {
+        SYSTEM_POWER_STATUS ps;
+        if (GetSystemPowerStatus(&ps) && (ps.ACLineStatus == 0 || ps.SystemStatusFlag == 1)) {
+            printf("  - This PC is on battery or battery saver. Laptop graphics drivers\n"
+                   "    cap the frame rate on battery (e.g. NVIDIA Battery Boost).\n");
+            n++;
+        }
+    }
+    n += nvidia_limits(exe, fps);
+    if (gpu_power_saving(exe)) {
+        printf("  - Windows Graphics settings run this game on the power-saving GPU.\n");
+        n++;
+    }
+#else
+    n += mangohud_limits(fps);
+#endif
+    n += wrapper_limits(exe, fps);
+    cfg_sibling(p, sizeof p, ini, "SystemSettings.ini");
+    if (ini_get(p, "[SystemSettings]", "UseVsync", v, sizeof v) && truthy(v) &&
+        (!hz || hz < fps)) {
+        if (hz) printf("  - VSync is on in the game's settings, which holds you to %d FPS.\n", hz);
+        else    printf("  - VSync is on in the game's settings, which holds you to your\n"
+                       "    monitor's refresh rate.\n");
+        n++;
+    }
+    n += warn_uncapfps(ini);
+    return n;
+}
+
+/* Driver limiters can't be read from here, so name where to look. */
+static void driver_hints(const char *ini) {
+    char p[1100], fs[16] = "", bl[16] = "";
+#ifdef _WIN32
+    DISPLAY_DEVICEA dd;
+    DWORD i;
+    int nv = 0, amd = 0, intel = 0;
+    for (i = 0; ; i++) {
+        memset(&dd, 0, sizeof dd); dd.cb = sizeof dd;
+        if (!EnumDisplayDevicesA(NULL, i, &dd, 0)) break;
+        if (strstr(dd.DeviceString, "NVIDIA")) nv = 1;
+        if (strstr(dd.DeviceString, "AMD") || strstr(dd.DeviceString, "Radeon")) amd = 1;
+        if (strstr(dd.DeviceString, "Intel")) intel = 1;
+    }
+    printf("IF YOU STILL SEE A CAP\n");
+    if (nv)    printf("  NVIDIA Control Panel / NVIDIA App: Max Frame Rate and Vertical sync,\n"
+                      "  both Global and the CMW.exe / CDW.exe program profile.\n");
+    if (amd)   printf("  AMD Adrenalin: Radeon Chill, Frame Rate Target Control and\n"
+                      "  Wait for Vertical Refresh, globally and in the game's profile.\n");
+    if (intel) printf("  Intel Graphics Software: frame rate limiter and VSync.\n");
+    if (!nv && !amd && !intel)
+        printf("  Your graphics driver's frame rate limiter and forced VSync settings.\n");
+#else
+    printf("IF YOU STILL SEE A CAP\n");
+    printf("  Check DXVK_FRAME_RATE / MangoHud fps_limit and your driver's VSync.\n");
+#endif
+    cfg_sibling(p, sizeof p, ini, "SystemSettings.ini");
+    if (ini_get(p, "[SystemSettings]", "Fullscreen", fs, sizeof fs) && truthy(fs) &&
+        !(ini_get(p, "[SystemSettings]", "Borderless", bl, sizeof bl) && truthy(bl)))
+        printf("  You use exclusive fullscreen: the game picks the display mode, and a\n"
+               "  driver that forces VSync holds you to that mode's refresh rate.\n");
+    printf("\n");
+}
+
+/* Highest refresh across attached displays - the primary is often not the gaming one. */
 static int refresh_rate(void) {
 #ifdef _WIN32
+    DISPLAY_DEVICEA dd;
     DEVMODEA dm;
-    memset(&dm, 0, sizeof dm);
-    dm.dmSize = sizeof dm;
-    if (!EnumDisplaySettingsA(NULL, ENUM_CURRENT_SETTINGS, &dm)) return 0;
-    if (dm.dmDisplayFrequency <= 1) return 0;       /* 0 and 1 mean "default" */
-    return (int)dm.dmDisplayFrequency;
+    DWORD i;
+    int best = 0;
+    for (i = 0; ; i++) {
+        memset(&dd, 0, sizeof dd); dd.cb = sizeof dd;
+        if (!EnumDisplayDevicesA(NULL, i, &dd, 0)) break;
+        if (!(dd.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP)) continue;
+        memset(&dm, 0, sizeof dm); dm.dmSize = sizeof dm;
+        if (EnumDisplaySettingsA(dd.DeviceName, ENUM_CURRENT_SETTINGS, &dm) &&
+            dm.dmDisplayFrequency > 1 && (int)dm.dmDisplayFrequency > best)
+            best = (int)dm.dmDisplayFrequency;
+    }
+    return best;
 #else
     const char *e = getenv("CHIV_HZ");
     return e ? atoi(e) : 0;
@@ -1357,10 +1763,8 @@ have_fps:
         pause_exit(1);
     }
     if (fps > 300) {
-        printf("\nWARNING: above roughly 500 FPS the game starts dropping your\n");
-        printf("         movement history, which causes teleporting. %d is under\n", fps);
-        printf("         that, but there is no benefit to a limit your monitor\n");
-        printf("         cannot display.\n");
+        printf("\nWARNING: very high limits bring back the movement problems online,\n");
+        printf("         and there is no benefit to a limit your monitor cannot display.\n");
     }
     printf("\n");
 
@@ -1377,6 +1781,15 @@ have_fps:
         printf("need Administrator. The flag will be cleared while writing and put\n");
         printf("back afterwards - if you set it to stop the game overwriting your\n");
         printf("settings, it keeps doing that.\n\n");
+    }
+
+    printf("Other frame rate limits on this PC:\n");
+    if (check_limiters(ini, path, fps, hz)) {
+        printf("\nAre you sure you want to proceed? [y/N] ");
+        if (!ask_yes(assume_yes)) { printf("\nNothing was changed.\n"); goto round_done; }
+        printf("\n");
+    } else {
+        printf("  none found\n\n");
     }
 
     if (did_sibling) {
@@ -1421,9 +1834,9 @@ have_fps:
                 if (fseek(f, SITES[i].off + SITES[i].index, SEEK_SET) != 0 ||
                     fwrite(bytes, 1, SITES[i].new_len, f) != (size_t)SITES[i].new_len) {
                     fclose(f);
-                    copy_file(backup, path);
+                    revert_sites(path, states);
                     if (exe_ro == 1) ro_set(path, 1);
-                    printf("ERROR: write failed. Restored from backup.\n");
+                    printf("ERROR: write failed. Game file put back as it was.\n");
                     pause_exit(1);
                 }
             }
@@ -1443,9 +1856,9 @@ have_fps:
                     window_state(got, &SITES[i]) != SITES[i].want) bad = 1;
             fclose(f);
             if (bad) {
-                copy_file(backup, path);
+                revert_sites(path, states);
                 if (exe_ro == 1) ro_set(path, 1);
-                printf("ERROR: verification failed. Restored from backup.\n");
+                printf("ERROR: verification failed. Game file put back as it was.\n");
                 pause_exit(1);
             }
         }
@@ -1456,7 +1869,8 @@ have_fps:
     /* ------------------------------------------------------- patch ini */
     {
         int changed = 0, wrote;
-        char inibak[1100];
+        char inibak[1100], *orig;
+        size_t olen = 0;
         size_t pl = strlen(ini);
 
         if (pl + 5 > sizeof inibak) { printf("ERROR: settings path too long.\n"); pause_exit(1); }
@@ -1464,11 +1878,13 @@ have_fps:
         memcpy(inibak + pl, ".bak", 5);
 
         if (ini_ro == 1) ro_set(ini, 0);
+        orig = read_whole(ini, &olen);
         wrote = ini_apply(ini, fps, &changed);
 
         /* The counter is not evidence. Read it back. */
         if (!wrote || !ini_verify(ini, fps)) {
-            if (file_exists(inibak)) copy_file(inibak, ini);
+            if (orig) write_whole(ini, orig, olen);
+            else if (file_exists(inibak)) copy_file(inibak, ini);
             if (ini_ro == 1) ro_set(ini, 1);
             printf("\nERROR: your settings file did not take the change:\n  %s\n\n", ini);
             if (ini_ro == 1)
@@ -1479,7 +1895,7 @@ have_fps:
             printf("under [Engine.Engine] - NOT under [UnrealEd.EditorEngine],\n");
             printf("which looks almost identical and is further down the file:\n");
             printf("    bSmoothFrameRate=TRUE\n");
-            printf("    MinSmoothedFrameRate=22\n");
+            printf("    MinSmoothedFrameRate=%d\n", fps);
             printf("    MaxSmoothedFrameRate=%d\n", fps);
             pause_exit(1);
         }
@@ -1487,15 +1903,15 @@ have_fps:
         printf("Settings updated and verified (%d line%s).\n",
                changed, changed == 1 ? "" : "s");
         if (ini_ro == 1) printf("Read-only put back on your settings file.\n");
+        free(orig);
     }
-
-    warn_uncapfps(ini);
 
     printf("\nDone. Start the game - you are limited to %d FPS.\n\n", fps);
     printf("DO NOT run the UNCAPFPS console command any more.\n");
     printf("  It turns the frame limiter off, which brings back the teleporting\n");
     printf("  and packet loss. The old version of this tool needed it. This one\n");
     printf("  does not.\n\n");
+    driver_hints(ini);
     printf("TO CHANGE THE LIMIT\n");
     printf("  Run this program again and type a different number.\n\n");
     printf("TO UNDO EVERYTHING\n");

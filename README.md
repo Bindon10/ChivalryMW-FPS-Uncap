@@ -69,7 +69,7 @@ for both games on its own. The usual spots are:
 **3. Double-click `ChivUnlock.exe`.** You get a menu:
 
 ```
-Chivalry - FPS limit fix  v2.2
+Chivalry - FPS limit fix  v2.3
 Medieval Warfare and Deadliest Warrior
 =======================================
 
@@ -131,6 +131,31 @@ Steam's *Verify integrity of game files* also works, and always will.
 
 ---
 
+## Still capped below your number?
+
+Before it changes anything, the tool looks for things outside the game that can cap your
+frame rate on their own, lists any it finds, and asks before carrying on:
+
+- RivaTuner (installed or running)
+- Bandicam, Dxtory, Fraps, Lossless Scaling or Special K running
+- **NVIDIA** *Max Frame Rate* or forced *Vertical sync*, in the game's profile or globally
+- Windows *Graphics settings* running the game on the power-saving GPU
+- the PC running on battery or battery saver
+- graphics wrappers next to the game (`d3d9.dll`, `dxgi.dll`, ...), a `dxvk.conf` frame
+  limit or forced VSync, and the `DXVK_FRAME_RATE` environment variable
+- on Linux, a MangoHud `fps_limit`
+- VSync turned on in the game's own settings
+- `UNCAPFPS` in a keybind or config file
+
+AMD and Intel driver settings cannot be read from outside, so check these yourself if you
+still see a cap, both globally and in the game's own profile:
+
+- **AMD** Adrenalin: *Radeon Chill*, *Frame Rate Target Control*, *Wait for Vertical Refresh*
+- **Intel** Graphics Software: frame rate limiter and VSync
+
+In exclusive fullscreen the game picks the display mode itself, so a driver that forces VSync
+can hold you to that mode's refresh rate even if your desktop runs higher.
+
 ## If something goes wrong
 
 The tool tells you exactly what it did and did not change. It never leaves a half-finished
@@ -176,9 +201,12 @@ and under the `[Engine.Engine]` heading set:
 
 ```ini
 bSmoothFrameRate=TRUE
-MinSmoothedFrameRate=22
+MinSmoothedFrameRate=165
 MaxSmoothedFrameRate=165
 ```
+
+Set **both** numbers to your limit. With the minimum lower, the game limits you to your
+recent *average* frame rate instead of the number you chose.
 
 > **Careful here.** Those three lines appear **twice** in that file. The second copy, about
 > 350 lines further down under `[UnrealEd.EditorEngine]`, belongs to the map editor and ships
@@ -225,7 +253,7 @@ In the settings file, under `[Engine.Engine]`:
 
 ```ini
 bSmoothFrameRate=TRUE
-MinSmoothedFrameRate=22
+MinSmoothedFrameRate=<your number>
 MaxSmoothedFrameRate=<your number>
 ```
 
